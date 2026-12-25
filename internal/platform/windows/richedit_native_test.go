@@ -754,3 +754,72 @@ func TestRichEditCaretAtRightEdge(t *testing.T) {
 		}
 	}
 }
+
+func TestRichEditPerMonitorScale(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	if !richEditAvailable() {
+		t.Skip("msftedit.dll windowless RichEdit unavailable on this architecture")
+	}
+	const title = "nsgo-richedit-per-monitor-scale"
+	hwnd := startApp(t, title, func(cx *core.Scope) core.Node {
+		return core.View{
+			Style: core.Style{Padding: core.All(16), Background: core.RGB(0xeeeeee)},
+			Children: []core.Node{core.Input{
+				AutoFocus: true, NoAutoCorrect: true, DefaultValue: "1234567890",
+				OnFocus: func() { cx.SetTitle(title + "|focused") },
+				Style: core.Style{
+					Width: core.Pt(100), Height: core.Pt(32), TextAlign: core.TextAlignEnd,
+					Background: core.RGB(0xffffff), Color: core.RGB(0),
+				},
+			}},
+		}
+	}, 272, 112)
+	waitForTitle(t, hwnd, title+"|focused", 5*time.Second)
+
+	var wantRight int
+	var otherScale float64
+	onMain(t, hwnd, func(w *window) {
+		in := w.focusedField()
+		if in == nil || in.re == nil {
+			t.Error("missing focused RichEdit field")
+			return
+		}
+		if w.scale > 1.25 {
+			otherScale = 1.0
+		} else {
+			otherScale = 2.0
+		}
+		w.scale = otherScale
+		if g := gpus.Load(); g != nil {
+			g.resize(w)
+		}
+		in.caretOn = false
+		wantRight = int(w.px(16 + 100))
+		w.redrawAll()
+		w.paint()
+	})
+	img, err := captureClient(hwnd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rightmost := -1
+	yMin := int(math.Round(16 * otherScale))
+	yMax := min(int(math.Round((16+32)*otherScale)), img.Bounds().Dy())
+	xMin := int(math.Round(16 * otherScale))
+	xMax := img.Bounds().Dx()
+	for y := yMin; y < yMax; y++ {
+		for x := xMin; x < xMax; x++ {
+			c := img.RGBAAt(x, y)
+			if c.R < 100 && c.G < 100 && c.B < 100 {
+				rightmost = max(rightmost, x)
+			}
+		}
+	}
+	margin := int(math.Ceil(12 * otherScale))
+	if rightmost < wantRight-margin || rightmost > wantRight+2 {
+		t.Errorf("scale %.2f: rightmost ink at x=%d, want [%d, %d]",
+			otherScale, rightmost, wantRight-margin, wantRight+2)
+	}
+}
