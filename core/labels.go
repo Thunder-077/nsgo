@@ -234,6 +234,28 @@ func (t *Tree) updateLabels() bool {
 			by[target] = append(by[target], label)
 		}
 	}
+	// A tab panel without a name of its own is named by the tab that controls it, as ARIA's tabs pattern labels each panel by its tab; a panel several tabs share takes the selected one's.
+	tabs := map[*node][]*node{}
+	for n, panels := range controlled {
+		if n.props.Role != RoleTab {
+			continue
+		}
+		for _, panel := range panels {
+			// A LabelFor that targets the panel is a name of its own too, already in by.
+			if panel.props.Role == RoleTabPanel && panel.props.Label == "" && (panel.labels == nil || len(panel.labels.by) == 0) && len(by[panel]) == 0 {
+				tabs[panel] = append(tabs[panel], n)
+			}
+		}
+	}
+	for panel, sources := range tabs {
+		if len(sources) > 1 {
+			sources = slices.DeleteFunc(sources, func(tab *node) bool { return !tab.props.Selected })
+		}
+		if len(sources) > 0 {
+			by[panel] = append(by[panel], sources...)
+			involved[panel] = true
+		}
+	}
 	for n, sources := range by {
 		if n.labels == nil || len(n.labels.by) == 0 {
 			slices.SortFunc(sources, func(a, b *node) int {
@@ -431,13 +453,15 @@ func (t *Tree) labelActive(n *node) bool {
 		if top == nil {
 			continue
 		}
+		modals := []*node{top}
 		for next := topModal(top); next != nil; next = topModal(top) {
 			top = next
+			modals = append(modals, top)
 		}
 		insideHost, above := host == t.view, false
 		for p := n; p != nil; p = p.parent {
 			insideHost = insideHost || p == host
-			above = above || p == top || p.hoist != nil && p.hoist.topmost() && p.hoist.host == top
+			above = above || p == top || slices.ContainsFunc(modals, func(m *node) bool { return aboveModal(p, m) })
 		}
 		if insideHost && !above {
 			return false

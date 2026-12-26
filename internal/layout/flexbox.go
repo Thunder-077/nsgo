@@ -140,7 +140,7 @@ func computeFlexboxLayout(n Node, in layoutInput) layoutOutput {
 	var clampedStyleSize Size[Opt]
 	if in.sizingMode == inherentSize {
 		clampedStyleSize = optsClamp(
-			optsAddF(optsAspectRatio(sizeMaybeResolve(style.Size, parentSize), aspectRatio), boxSizingAdjustment),
+			optsAddF(resolveSize(style.Size, style.MinSize, style.MaxSize, parentSize, aspectRatio), boxSizingAdjustment),
 			minSize, maxSize)
 	}
 
@@ -547,7 +547,7 @@ func flexGenerateItems(n Node, c *flexConstants, items []flexItem) []flexItem {
 			node:  child,
 			style: cs,
 			order: uint32(index),
-			size: optsAddF(optsAspectRatio(sizeMaybeResolve(cs.Size, percentBasis), aspectRatio),
+			size: optsAddF(resolveSize(cs.Size, cs.MinSize, cs.MaxSize, percentBasis, aspectRatio),
 				boxSizingAdjustment),
 			sizeStyle:     cs.Size,
 			minSize:       optsAddF(sizeMaybeResolve(cs.MinSize, percentBasis), boxSizingAdjustment),
@@ -1025,8 +1025,8 @@ func flexItemKnownDimensionDefiniteness(c *flexConstants, it *flexItem) Size[boo
 // sizing the container under definite or min-content available space.
 func flexItemMainLength(c *flexConstants, child *flexItem) float32 {
 	paddingBorderSum := rectMainSum(rectAdd(child.padding, child.border), c.dir)
-	return fmax(fmaxOpt(child.flexBasis, child.minSize.main(c.dir))+rectMainSum(child.margin, c.dir),
-		paddingBorderSum)
+	return fmax(fclamp(child.flexBasis, child.minSize.main(c.dir), child.maxSize.main(c.dir))+
+		rectMainSum(child.margin, c.dir), paddingBorderSum)
 }
 
 // flexLongestLine is the longest line's length: its items' lengths and

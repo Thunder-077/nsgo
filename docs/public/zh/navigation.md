@@ -30,7 +30,7 @@ return nav.Stack(core.Style{FlexGrow: 1}, func(cx *core.Scope, route string, dep
 - 页面自己的 `Header` 替换标题，比如放一个搜索框。
 - `HeaderLargeTitle` 显示大标题，页面滚动时收起。
 - `HeaderTitleStyle` 设置标题字体。
-- `cx.OnBackPress` 在返回前运行，用于处理未保存的修改。`NoPopOnSwipe` 关闭 iOS 的滑动返回。
+- `cx.OnBackPress` 在返回前运行，用于处理未保存的修改。在 Android 14+ 上用 `cx.OnBackPressWith` 搭配 `core.BackOptions.OnProgress` 可从 `core.BackProgress`（`Edge`、`[0, 1]` 内的 `Progress` 以及 `BackGestureStart`/`Move`/`Cancel`/`Finish` 阶段）驱动自定义预测式返回手势；最顶层模态框内的处理器在关闭模态框前优先生效，而模态框背后的处理器在模态框打开期间暂停响应。`NoPopOnSwipe` 关闭 iOS 的滑动返回。
 
 ## 全屏
 
@@ -104,7 +104,7 @@ return base.SplitView{
   - `ShellTab.TestID` 命名绘制栏里的标签或操作按钮（以及系统栏项的标识符），方便测试按 ID 点击和断言选中态；需要命名分区容器视图时用 `ShellTab.SectionTestID`。
   - 设置 `ShellTab.OnPress`（可搭配 `Variant: ui.ShellTabAccent`，纯图标操作搭配 `Label`/`LabelFunc`）可在栏里放一个操作按钮（例如打开面板的 `+`）：点击时只执行回调、不改变 `Selected`，无障碍角色为按钮而非标签。包含操作项的 `TabShell` 在所有平台都会回退到绘制栏。
   - 设置 `Form: ui.TabShellSidebar` 显示为侧边栏，或用 `Widths` 按窗口宽度选择形态和边，例如手机上底部标签栏、平板上导航栏（`Edge: mobile.TabBarLeading`）、宽窗口上侧边栏（[标签栏](ui/tabs.md#标签栏)）。形态切换时分区保留状态。
-- `mobile.TabBar` 是 iOS 和 Android 的系统标签栏，带液态玻璃或 Material 外观。`Badge` 显示数字或小红点，`TabBarItem.TestID` 设置各项标识符。
+- `mobile.TabBar` 是 iOS 和 Android 的系统标签栏，带液态玻璃或 Material 外观。`Badge` 显示数字或小红点，`TabBarItem.IconColor` 给某一项的图标单独设色（选中与否都不变），`TabBarItem.TestID` 设置各项标识符。
 
 ```go
 mobile.TabBar{

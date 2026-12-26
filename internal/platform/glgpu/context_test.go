@@ -119,6 +119,9 @@ type mockGL struct {
 	unpackRowLen   int32
 	enabledCaps    map[uint32]bool
 	viewport       [4]int32
+	rows           int32  // glsl.RowsUniform
+	glError        uint32 // what GetError returns next
+	noMemory       bool   // whether allocations fail
 	depthRange     [2]float32
 	scissor        [4]int32
 	cullFace       uint32
@@ -222,12 +225,23 @@ func (m *mockGL) GetProgramiv(prog, pname uint32) int32 {
 func (m *mockGL) GetProgramInfoLog(uint32) string { return "mock link error" }
 func (m *mockGL) DeleteProgram(prog uint32)       { delete(m.livePrograms, prog) }
 func (m *mockGL) UseProgram(prog uint32)          { m.boundProg = prog }
+
+// mockRowsLoc is where every program of mockGL has glsl.RowsUniform.
+const mockRowsLoc = 1000
+
 func (m *mockGL) GetUniformLocation(prog uint32, name string) int32 {
+	if name == glsl.RowsUniform {
+		return mockRowsLoc
+	}
 	// Return deterministic non-negative location for each sampler name.
 	m.samplerUniforms[name] = -1
 	return int32(len(m.samplerUniforms))
 }
 func (m *mockGL) Uniform1i(loc, v int32) {
+	if loc == mockRowsLoc {
+		m.rows = v
+		return
+	}
 	for k, cur := range m.samplerUniforms {
 		if cur == -1 {
 			m.samplerUniforms[k] = v
@@ -256,6 +270,7 @@ func (m *mockGL) GenBuffer() uint32 {
 func (m *mockGL) DeleteBuffer(id uint32)       { delete(m.liveBuffers, id) }
 func (m *mockGL) BindBuffer(target, id uint32) { m.boundBuffers[target] = id }
 func (m *mockGL) BufferData(target uint32, size int, data []byte, usage uint32) {
+	m.allocate()
 	id := m.boundBuffers[target]
 	buf := make([]byte, size)
 	copy(buf, data)
@@ -330,6 +345,7 @@ func (m *mockGL) PixelStorei(pname uint32, param int32) {
 	}
 }
 func (m *mockGL) TexImage2D(target uint32, level, internalFormat, width, height, border int32, format, typ uint32, data []byte) {
+	m.allocate()
 }
 func (m *mockGL) TexSubImage2D(target uint32, level, x, y, width, height int32, format, typ uint32, data []byte) {
 	m.texUploads = append(m.texUploads, mockTexUpload{
@@ -438,6 +454,7 @@ func (m *mockGL) GenRenderbuffer() uint32 {
 func (m *mockGL) DeleteRenderbuffer(id uint32)       { delete(m.liveRenderbuffers, id) }
 func (m *mockGL) BindRenderbuffer(target, id uint32) { m.boundRB = id }
 func (m *mockGL) RenderbufferStorageMultisample(target uint32, samples int32, internalFormat uint32, width, height int32) {
+	m.allocate()
 	if m.boundRB != 0 {
 		m.liveRenderbuffers[m.boundRB] = mockRenderbuffer{
 			samples:        samples,
@@ -567,7 +584,19 @@ func (m *mockGL) GetIntegerv(pname uint32) int32 {
 	}
 	return 0
 }
-func (m *mockGL) GetError() uint32 { return 0 }
+
+// allocate sets GL_OUT_OF_MEMORY where noMemory has an allocation fail.
+func (m *mockGL) allocate() {
+	if m.noMemory {
+		m.glError = gpuGLOutOfMemory
+	}
+}
+
+func (m *mockGL) GetError() uint32 {
+	e := m.glError
+	m.glError = 0
+	return e
+}
 
 const testTexturedLitWGSL = `
 struct Frame {
@@ -684,7 +713,7 @@ func TestGLGPUUniformBlocksAndCombinedSamplerPairs(t *testing.T) {
 				t.Fatalf("shader sources did not start with %q: %+v", tc.wantVersion, gl.shaderSources)
 			}
 			// Verify clip-space Z remap is present in vertex shader.
-			if !strings.Contains(gl.shaderSources[0], "gl_Position.z = gl_Position.z * 2.0 - gl_Position.w;") {
+			if !strings.Contains(gl.shaderSources[0], "gl_Position = vec4(gl_Position.x, nsgo_rows < 0 ? -gl_Position.y : gl_Position.y, gl_Position.z * 2.0 - gl_Position.w, gl_Position.w);") {
 				t.Errorf("vertex shader missing OpenGL clip-space Z remap:\n%s", gl.shaderSources[0])
 			}
 			// Uniform block UB0 must be bound to slot 0.
@@ -817,6 +846,53 @@ func TestGLGPUVertexAttributeLayoutFloatIntUnormAndInstancing(t *testing.T) {
 	}
 }
 
+// TestGLGPUDrawsTexturesTopRowFirst checks the state a pass sets for the same rects and winding in the surface, whose rows go up, and in a texture, whose rows go down as an upload's do (#5488).
+func TestGLGPUDrawsTexturesTopRowFirst(t *testing.T) {
+	ir := compileTestWGSL(t, testTexturedLitWGSL)
+	for _, tc := range []struct {
+		name              string
+		texture           driver.GPUID
+		viewport, scissor [4]int32
+		rows              int32
+		frontFace         uint32
+	}{
+		{"surface", 0, [4]int32{10, 70, 100, 60}, [4]int32{12, 86, 50, 40}, 150, gpuGLCW},
+		{"texture", 2, [4]int32{10, 20, 100, 60}, [4]int32{12, 24, 50, 40}, -1, gpuGLCCW},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gl := newMockGL()
+			ctx := newGLGPUContext(gl, false, 1, driver.DefaultGPULimits(), driver.GPUFeatures{})
+			_, errs := ctx.executeFrame(driver.GPUFrame{
+				Generation: 1,
+				Ops: []driver.GPUResourceOp{
+					{Kind: driver.GPUOpCreateTexture, ID: 2, Texture: &driver.GPUTextureDesc{Width: 200, Height: 150, Format: driver.GPUFormatRGBA8Unorm, Usage: driver.GPUTextureRenderAttachment}},
+					{Kind: driver.GPUOpCreatePipeline, ID: 1, Pipeline: &driver.GPUPipelineDesc{
+						Vertex:    driver.GPUShaderStage{IR: ir},
+						Fragment:  driver.GPUShaderStage{IR: ir},
+						Primitive: driver.GPUPrimitiveState{FrontFace: driver.GPUFrontCW, CullMode: driver.GPUCullBack},
+						Targets:   []driver.GPUColorTargetState{{Format: driver.GPUFormatRGBA8Unorm}},
+					}},
+				},
+				Passes: []driver.GPUPass{{
+					ColorAttachments: []driver.GPUColorAttachment{{Texture: tc.texture, LoadOp: driver.GPULoadClear}},
+					Commands: []driver.GPUCommand{
+						{Kind: driver.GPUCmdSetViewport, F0: 10, F1: 20, F2: 100, F3: 60, F5: 1},
+						{Kind: driver.GPUCmdSetScissor, I0: 12, I1: 24, I2: 50, I3: 40},
+						{Kind: driver.GPUCmdSetPipeline, ID: 1},
+						{Kind: driver.GPUCmdDraw, U0: 3},
+					},
+				}},
+			}, 9, 200, 150)
+			if len(errs) != 0 {
+				t.Fatalf("errs: %+v", errs)
+			}
+			if gl.viewport != tc.viewport || gl.scissor != tc.scissor || gl.rows != tc.rows || gl.frontFace != tc.frontFace {
+				t.Errorf("viewport %v, scissor %v, rows %d, front face %#x, want %v, %v, %d, %#x", gl.viewport, gl.scissor, gl.rows, gl.frontFace, tc.viewport, tc.scissor, tc.rows, tc.frontFace)
+			}
+		})
+	}
+}
+
 func TestGLGPURenderStateDepthCullBlendViewportScissor(t *testing.T) {
 	ir := compileTestWGSL(t, testTexturedLitWGSL)
 	gl := newMockGL()
@@ -929,11 +1005,10 @@ func TestGLGPUOffscreenFBOAndReadback(t *testing.T) {
 	if len(rbs) != 3 {
 		t.Fatalf("readbacks len = %d, want 3", len(rbs))
 	}
-	// Offscreen color texture (ID 1) was rendered to -> flipY reverses bottom-to-top rows so top row is red!
-	if !bytes.Equal(rbs[0].pixels[:4], []byte{255, 0, 0, 255}) || !bytes.Equal(rbs[0].pixels[8:12], []byte{0, 0, 255, 255}) {
-		t.Errorf("rendered texture readback not flipped to top-row-first: %v", rbs[0].pixels)
+	// Drawn (ID 1) and uploaded (ID 3) textures both hold their top row first, so neither flips.
+	if !bytes.Equal(rbs[0].pixels[:4], []byte{0, 0, 255, 255}) || !bytes.Equal(rbs[0].pixels[8:12], []byte{255, 0, 0, 255}) {
+		t.Errorf("rendered texture readback unexpectedly flipped: %v", rbs[0].pixels)
 	}
-	// Uploaded-only texture (ID 3) kept top-row-first layout -> no flip!
 	if !bytes.Equal(rbs[1].pixels[:4], []byte{0, 0, 255, 255}) {
 		t.Errorf("uploaded texture readback unexpectedly flipped: %v", rbs[1].pixels)
 	}
@@ -1230,7 +1305,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 		if err != nil {
 			t.Fatalf("version %v compilePipelineGLSL: %v", ver, err)
 		}
-		if !strings.Contains(src.VertexSource, "gl_Position.z = gl_Position.z * 2.0 - gl_Position.w;") {
+		if !strings.Contains(src.VertexSource, "gl_Position = vec4(gl_Position.x, nsgo_rows < 0 ? -gl_Position.y : gl_Position.y, gl_Position.z * 2.0 - gl_Position.w, gl_Position.w);") {
 			t.Errorf("version %v vertex shader missing Z remap:\n%s", ver, src.VertexSource)
 		}
 		if !strings.Contains(src.FragmentSource, "texture(") || !strings.Contains(src.FragmentSource, "normalize(") {
@@ -1347,9 +1422,6 @@ func TestGLGPUCopyPassInterleavedOrder(t *testing.T) {
 		if sc {
 			t.Errorf("blit %d ran with GL_SCISSOR_TEST enabled", i)
 		}
-	}
-	if !ctx.textures[4].rendered || !ctx.textures[6].rendered {
-		t.Errorf("copied render-target textures should inherit rendered=true, got dst4=%v dst6=%v", ctx.textures[4].rendered, ctx.textures[6].rendered)
 	}
 }
 
@@ -1510,6 +1582,8 @@ func TestGLGPUCompressedTextureFormatsAndUpload(t *testing.T) {
 		{driver.GPUFormatBC3RGBAUnormSRGB, gpuGLCompressedSDXT5},
 		{driver.GPUFormatBC7RGBAUnorm, gpuGLCompressedBPTC},
 		{driver.GPUFormatBC7RGBAUnormSRGB, gpuGLCompressedSBPTC},
+		{driver.GPUFormatBC6HRGBUfloat, gpuGLCompressedBPTCUF},
+		{driver.GPUFormatBC6HRGBFloat, gpuGLCompressedBPTCSF},
 		{driver.GPUFormatETC2RGB8Unorm, gpuGLCompressedETC2RGB},
 		{driver.GPUFormatETC2RGB8UnormSRGB, gpuGLCompressedSETC2R},
 		{driver.GPUFormatETC2RGBA8Unorm, gpuGLCompressedETC2A},
@@ -1553,8 +1627,8 @@ func TestGLGPUReadbackFloatAndPackedFormats(t *testing.T) {
 			return driver.GPUPass{ColorAttachments: []driver.GPUColorAttachment{{Texture: id, LoadOp: driver.GPULoadClear}}}
 		}
 
-		// glReadPixels returns rows bottom first: the bottom pixel (0.5, 1, 2.5, 1), the top (-2, 0.25, 0, 0.5).
-		gl.readPixelsSource = packFloats(0.5, 1, 2.5, 1, -2, 0.25, 0, 0.5)
+		// glReadPixels returns a texture's rows as it holds them: the top pixel (-2, 0.25, 0, 0.5), the bottom (0.5, 1, 2.5, 1).
+		gl.readPixelsSource = packFloats(-2, 0.25, 0, 0.5, 0.5, 1, 2.5, 1)
 		frame := driver.GPUFrame{Generation: 1, Ops: append(rendered(1, driver.GPUFormatRGBA16Float),
 			driver.GPUResourceOp{Kind: driver.GPUOpReadTexture, ID: 1, ReadbackID: 1}), Passes: []driver.GPUPass{pass(1)}}
 		rbs, errs := ctx.executeFrame(frame, 0, 1, 2)
@@ -1577,7 +1651,7 @@ func TestGLGPUReadbackFloatAndPackedFormats(t *testing.T) {
 		if len(errs) != 0 || len(rbs) != 1 {
 			t.Fatalf("es=%v RGB10A2Unorm: readbacks %+v, errs %+v", es, rbs, errs)
 		}
-		if want := []byte{5, 6, 7, 8, 1, 2, 3, 4}; !bytes.Equal(rbs[0].pixels, want) {
+		if want := []byte{1, 2, 3, 4, 5, 6, 7, 8}; !bytes.Equal(rbs[0].pixels, want) {
 			t.Errorf("es=%v RGB10A2Unorm readback = %v, want %v", es, rbs[0].pixels, want)
 		}
 		if got := gl.readPixelsTypes[len(gl.readPixelsTypes)-1]; got != [2]uint32{gpuGLRGBA, gpuGLUnsignedInt2101010R} {
@@ -1834,6 +1908,67 @@ func TestGLSupportsMSAA4xQuery(t *testing.T) {
 	}
 }
 
+// TestGLGPUStopsDrawingOutOfMemory checks that a frame whose allocation fails draws nothing, as NVIDIA's driver crashes drawing after one, and that neither does any later frame (#5489).
+func TestGLGPUStopsDrawingOutOfMemory(t *testing.T) {
+	ir := compileTestWGSL(t, testTexturedLitWGSL)
+	pipeline := driver.GPUResourceOp{Kind: driver.GPUOpCreatePipeline, ID: 1, Pipeline: &driver.GPUPipelineDesc{
+		Vertex: driver.GPUShaderStage{IR: ir}, Fragment: driver.GPUShaderStage{IR: ir},
+		Targets: []driver.GPUColorTargetState{{Format: driver.GPUFormatRGBA8Unorm}},
+	}}
+	pass := driver.GPUPass{
+		ColorAttachments: []driver.GPUColorAttachment{{LoadOp: driver.GPULoadClear}},
+		Commands:         []driver.GPUCommand{{Kind: driver.GPUCmdSetPipeline, ID: 1}, {Kind: driver.GPUCmdDraw, U0: 3}},
+	}
+	read := driver.GPUResourceOp{Kind: driver.GPUOpReadTexture, ReadbackSurface: true, ReadbackID: 7}
+	for name, op := range map[string]driver.GPUResourceOp{
+		"buffer":               {Kind: driver.GPUOpCreateBuffer, ID: 2, Buffer: &driver.GPUBufferDesc{Size: 64, Usage: driver.GPUBufferUniform}},
+		"texture":              {Kind: driver.GPUOpCreateTexture, ID: 2, Texture: &driver.GPUTextureDesc{Width: 8, Height: 8, Format: driver.GPUFormatRGBA8Unorm, Usage: driver.GPUTextureSampled}},
+		"multisampled texture": {Kind: driver.GPUOpCreateTexture, ID: 2, Texture: &driver.GPUTextureDesc{Width: 8, Height: 8, SampleCount: 4, Format: driver.GPUFormatRGBA8Unorm, Usage: driver.GPUTextureRenderAttachment}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gl := newMockGL()
+			ctx := newGLGPUContext(gl, false, 1, driver.DefaultGPULimits(), driver.GPUFeatures{MSAA4x: true})
+			if _, errs := ctx.executeFrame(driver.GPUFrame{Generation: 1, Ops: []driver.GPUResourceOp{pipeline}, Passes: []driver.GPUPass{pass}}, 9, 8, 8); len(errs) != 0 || len(gl.drawCalls) != 1 {
+				t.Fatalf("with memory: %d draws, errors %+v", len(gl.drawCalls), errs)
+			}
+			gl.noMemory = true
+			frame := driver.GPUFrame{Generation: 1, Ops: []driver.GPUResourceOp{op, read}, Passes: []driver.GPUPass{pass}}
+			readbacks, errs := ctx.executeFrame(frame, 9, 8, 8)
+			if len(errs) != 1 || errs[0].code != driver.GPUErrorOutOfMemory {
+				t.Errorf("errors = %+v, want one GPUErrorOutOfMemory", errs)
+			}
+			if len(readbacks) != 1 || readbacks[0].id != 7 || readbacks[0].errMsg == "" {
+				t.Errorf("readbacks = %+v, want 7 failed", readbacks)
+			}
+			gl.noMemory = false
+			readbacks, errs = ctx.executeFrame(driver.GPUFrame{Generation: 1, Ops: []driver.GPUResourceOp{read}, Passes: []driver.GPUPass{pass}}, 9, 8, 8)
+			if len(errs) != 0 || len(readbacks) != 1 || readbacks[0].errMsg == "" {
+				t.Errorf("next frame: readbacks %+v, errors %+v, want 7 failed and the error said once", readbacks, errs)
+			}
+			if len(gl.drawCalls) != 1 || !ctx.RanOutOfMemory() {
+				t.Errorf("%d draws, RanOutOfMemory %v, want nothing drawn since memory ran out", len(gl.drawCalls), ctx.RanOutOfMemory())
+			}
+			ctx.destroyAll()
+		})
+	}
+}
+
+func TestGLSwapchainMSAA4xRunsOutOfMemory(t *testing.T) {
+	gl := newMockGL()
+	gl.noMemory = true
+	ctx := newGLGPUContext(gl, true, 1, driver.DefaultGPULimits(), driver.GPUFeatures{MSAA4x: true})
+	if ctx.HasMemory() {
+		t.Error("HasMemory is true where no buffer can be made")
+	}
+	var msaa glSwapchainMSAA
+	if fbo := msaa.ensure(ctx, 64, 48, 4, driver.GPUFormatRGBA8Unorm, driver.GPUFormatDepth24Plus); fbo != 0 || !ctx.RanOutOfMemory() {
+		t.Errorf("framebuffer %d, RanOutOfMemory %v, want none", fbo, ctx.RanOutOfMemory())
+	}
+	if len(gl.liveRenderbuffers) != 0 || len(gl.liveFBOs) != 0 {
+		t.Errorf("%d renderbuffers and %d framebuffers leaked", len(gl.liveRenderbuffers), len(gl.liveFBOs))
+	}
+}
+
 func TestGLSwapchainMSAA4xResolveAndReadback(t *testing.T) {
 	gl := newMockGL()
 	ctx := newGLGPUContext(gl, true, 1, driver.DefaultGPULimits(), driver.GPUFeatures{
@@ -1841,7 +1976,7 @@ func TestGLSwapchainMSAA4xResolveAndReadback(t *testing.T) {
 		Depth32Float: true,
 	})
 	var msaa glSwapchainMSAA
-	fbo := msaa.ensure(gl, 64, 48, 4, driver.GPUFormatRGBA8Unorm, driver.GPUFormatDepth24Plus)
+	fbo := msaa.ensure(ctx, 64, 48, 4, driver.GPUFormatRGBA8Unorm, driver.GPUFormatDepth24Plus)
 	if fbo == 0 {
 		t.Fatal("msaa.ensure returned 0")
 	}
@@ -1854,7 +1989,7 @@ func TestGLSwapchainMSAA4xResolveAndReadback(t *testing.T) {
 		t.Fatalf("depthRB = %+v (ok=%v), want 4x DEPTH24 64x48", depthRB, ok)
 	}
 	// Calling ensure with unchanged dimensions reuses the FBO without reallocating.
-	if again := msaa.ensure(gl, 64, 48, 4, driver.GPUFormatRGBA8Unorm, driver.GPUFormatDepth24Plus); again != fbo {
+	if again := msaa.ensure(ctx, 64, 48, 4, driver.GPUFormatRGBA8Unorm, driver.GPUFormatDepth24Plus); again != fbo {
 		t.Fatalf("ensure reused FBO = %d, want %d", again, fbo)
 	}
 
@@ -1904,7 +2039,7 @@ func TestGLSwapchainMSAA4xResolveAndReadback(t *testing.T) {
 	}
 
 	// Resizing recreates the FBO and deletes the previous FBO & renderbuffers.
-	resized := msaa.ensure(gl, 128, 96, 4, driver.GPUFormatRGBA8Unorm, driver.GPUFormatDepth24PlusStencil8)
+	resized := msaa.ensure(ctx, 128, 96, 4, driver.GPUFormatRGBA8Unorm, driver.GPUFormatDepth24PlusStencil8)
 	if resized == 0 || resized == fbo {
 		t.Fatalf("resized FBO = %d, want fresh FBO != %d", resized, fbo)
 	}
@@ -1917,7 +2052,7 @@ func TestGLSwapchainMSAA4xResolveAndReadback(t *testing.T) {
 
 	// Incomplete FBO cleans up without leaking objects.
 	gl.fboStatus = 0x8CD6 // GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT
-	if bad := msaa.ensure(gl, 256, 256, 4, driver.GPUFormatRGBA8Unorm, driver.GPUFormatDepth24Plus); bad != 0 {
+	if bad := msaa.ensure(ctx, 256, 256, 4, driver.GPUFormatRGBA8Unorm, driver.GPUFormatDepth24Plus); bad != 0 {
 		t.Fatalf("incomplete FBO returned %d, want 0", bad)
 	}
 	if len(gl.liveFBOs) != 0 || len(gl.liveRenderbuffers) != 0 {
@@ -2003,8 +2138,8 @@ func TestGLOffscreenMSAA4xRenderTargetAndResolve(t *testing.T) {
 	if !msaaColor.isRB || msaaColor.sampleCount != 4 || !msaaDepth.isRB || msaaDepth.sampleCount != 4 {
 		t.Fatalf("expected MSAA color and depth to use 4x renderbuffers: color=%+v depth=%+v", msaaColor, msaaDepth)
 	}
-	if resolveTex.isRB || !resolveTex.rendered {
-		t.Fatalf("expected resolve texture to be single-sampled texture with rendered=true: %+v", resolveTex)
+	if resolveTex.isRB {
+		t.Fatalf("expected resolve texture to be a single-sampled texture: %+v", resolveTex)
 	}
 	if len(gl.liveRenderbuffers) != 2 || len(gl.liveTextures) != 1 {
 		t.Fatalf("liveRenderbuffers=%d liveTextures=%d, want 2 and 1", len(gl.liveRenderbuffers), len(gl.liveTextures))
@@ -2149,7 +2284,7 @@ func TestGLSwapchainMSAA4xPartialPassStillResolves(t *testing.T) {
 	gl := newMockGL()
 	ctx := newGLGPUContext(gl, true, 1, driver.DefaultGPULimits(), driver.GPUFeatures{MSAA4x: true})
 	var msaa glSwapchainMSAA
-	fbo := msaa.ensure(gl, 32, 32, 4, driver.GPUFormatRGBA8Unorm, driver.GPUFormatUndefined)
+	fbo := msaa.ensure(ctx, 32, 32, 4, driver.GPUFormatRGBA8Unorm, driver.GPUFormatUndefined)
 	if fbo == 0 {
 		t.Fatal("msaa.ensure returned 0")
 	}

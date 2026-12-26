@@ -337,6 +337,39 @@ func (s *recordingSurface) Drag(path []driver.Point) error {
 
 func (s *recordingSurface) Sync() {}
 
+func TestTargetPressesTheCharactersASelectorNames(t *testing.T) {
+	a := Start(t, func(*core.Scope) core.Node {
+		return core.View{Style: core.Style{Padding: core.All(20)}, Children: []core.Node{
+			core.Text{TestID: "note", Style: core.Style{Width: core.Pt(300)}, Spans: []core.Span{
+				{Content: "See "}, {Content: "the notes", OnPress: func(core.PressEvent) {}, OnLongPress: func(core.PressEvent) {}}, {Content: "."},
+			}},
+		}}
+	}, Size(400, 200))
+	surf := &recordingSurface{}
+	a.target = &target{a: a, surface: surf}
+	defer func() { a.target = nil }()
+
+	v := a.Find("id:note")
+	a.Press("text:the notes")
+	a.Press("text:/notes/")
+	a.Press("id:note")
+	if len(surf.presses) != 3 {
+		t.Fatalf("presses = %v, want three", surf.presses)
+	}
+	link := v.Spans[1]
+	for i, at := range surf.presses[:2] {
+		if got := v.textIndexAt(at); got < link.Start || got >= link.End {
+			t.Errorf("press %d at %v lands on byte %d, outside the link", i, at, got)
+		}
+	}
+	if surf.presses[0].X >= surf.presses[1].X {
+		t.Errorf("presses at %v, want the second on the later word", surf.presses)
+	}
+	if _, middle := v.center(); surf.presses[2] != middle {
+		t.Errorf("a selector that names the view presses %v, want its middle %v", surf.presses[2], middle)
+	}
+}
+
 type pinchRecordingSurface struct {
 	recordingSurface
 	pinchAt     driver.Point
@@ -659,6 +692,48 @@ func TestTargetAnswersTheURLsTheAppOpens(t *testing.T) {
 	}
 	if !slices.Equal(a.OpenedURLs, []string{"https://example.com/a", "https://example.com/b"}) {
 		t.Errorf("opened = %q", a.OpenedURLs)
+	}
+}
+
+// A target answers the files the app opens, reveals and trashes as the test says, rather than hand them to the apps, the file manager and the Trash of whoever runs the test.
+func TestTargetAnswersTheFilesTheAppOpens(t *testing.T) {
+	a := Start(t, func(*core.Scope) core.Node { return core.View{} })
+	tg := &target{a: a}
+	a.target = tg
+	defer func() { a.target = nil }()
+	var got []driver.Event
+	ask := func(kind driver.ItemKind, id uint32, path string) {
+		t.Helper()
+		it := driver.MountItem{Kind: kind, Count: id, Payload: &driver.SharedFile{Path: path}}
+		if !tg.take(0, &it, func(ev driver.Event) { got = append(got, ev) }) {
+			t.Fatalf("the platform was left to answer %v of %s", kind, path)
+		}
+		tg.observe(0, &driver.MountBatch{Items: []driver.MountItem{it}})
+		tg.drain()
+	}
+	ask(driver.ItemOpenFile, 3, "/a")
+	ask(driver.ItemRevealFile, 4, "/a")
+	ask(driver.ItemTrashFile, 5, "/a")
+	a.OpenFile = func(driver.SharedFile) bool { return false }
+	a.RevealFile = func(string) bool { return false }
+	a.TrashFile = func(string) (string, error) { return "", core.ErrNoTrash }
+	ask(driver.ItemOpenFile, 6, "/b")
+	ask(driver.ItemRevealFile, 7, "/b")
+	ask(driver.ItemTrashFile, 8, "/b")
+	want := []driver.Event{
+		{Kind: driver.EventFiles, Count: 3, Finished: true},
+		{Kind: driver.EventFiles, Count: 4, Finished: true},
+		{Kind: driver.EventFiles, Count: 5, Finished: true},
+		{Kind: driver.EventFiles, Count: 6},
+		{Kind: driver.EventFiles, Count: 7},
+		{Kind: driver.EventFiles, Count: 8, Text: driver.NoTrash},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("answers = %+v, want %+v", got, want)
+	}
+	both := []string{"/a", "/b"}
+	if len(a.OpenedFiles) != 2 || !slices.Equal(a.RevealedFiles, both) || !slices.Equal(a.TrashedFiles, both) {
+		t.Errorf("opened %+v, revealed %q, trashed %q", a.OpenedFiles, a.RevealedFiles, a.TrashedFiles)
 	}
 }
 
@@ -1998,5 +2073,22 @@ func TestTargetSettleIgnoresOngoingProgressOnlyCommits(t *testing.T) {
 	}
 	if took < 140*time.Millisecond || took >= time.Second {
 		t.Fatalf("delayed commit: settle took %v, want ~150ms (50ms delay + quietFor)", took)
+	}
+}
+
+// A styled text inside the view that takes the press, such as a line of an editor, is pressed at its middle.
+func TestTargetPressesTheMiddleOfATextInAPressable(t *testing.T) {
+	a := Start(t, func(*core.Scope) core.Node {
+		return core.View{TestID: "line", OnPress: func(core.PressEvent) {}, Children: []core.Node{
+			core.Text{Style: core.Style{Width: core.Pt(300)}, Spans: []core.Span{{Content: "Some "}, {Content: "bold", Style: core.Style{FontWeight: 700}}, {Content: " text"}}},
+		}}
+	}, Size(400, 200))
+	surf := &recordingSurface{}
+	a.target = &target{a: a, surface: surf}
+	defer func() { a.target = nil }()
+
+	a.Press("text:Some bold text")
+	if _, middle := a.Find("text:Some bold text").center(); len(surf.presses) != 1 || surf.presses[0] != middle {
+		t.Errorf("presses at %v, want one at the middle %v", surf.presses, middle)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/cuda"
 	"github.com/nsgo-dev/nsgo/internal/platform/glgpu"
 	"github.com/nsgo-dev/nsgo/internal/platform/imagedecode"
 )
@@ -997,6 +998,7 @@ type wglRunner struct {
 	msaa              glgpu.SwapchainMSAA
 	cfg               driver.GPUViewConfig
 	width, height     int32
+	lost              bool // whether it reported GPUEventDeviceLost
 }
 
 var _ driver.GPUHeadless = (*wglRunner)(nil)
@@ -1146,7 +1148,12 @@ func (r *wglRunner) start() error {
 		CompressedFormats:      compFormats,
 		FormatUsages:           glgpu.FormatUsages(api.extensions(), major, minor, false),
 	}
+	cu := cuda.ForCurrentGL()
+	feat.ImportCUDA = cu != nil
 	r.gl = glgpu.NewContext(api, false, 1, lim, feat)
+	if cu != nil {
+		r.gl.SetCUDA(cu)
+	}
 	vendor := api.glString(glgpu.GLVendor)
 	version := api.glString(glgpu.GLVersion)
 	if dc := glgpu.NewDefaultDiskProgramCache(vendor, renderer, version); dc != nil {
@@ -1212,12 +1219,27 @@ func (r *wglRunner) rebuildSurface(w, h int32) error {
 		gl.BindTexture(glgpu.GLTexture2D, 0)
 		return t
 	}
+	outOfMemory := func() error {
+		if r.gl.RanOutOfMemory() {
+			return fmt.Errorf("OpenGL ran out of memory making the %dx%d surface", r.width, r.height)
+		}
+		return nil
+	}
+	if !r.gl.HasMemory() {
+		return outOfMemory()
+	}
 	r.color = makeTex(driver.GPUFormatRGBA8Unorm)
+	if err := outOfMemory(); err != nil {
+		return err
+	}
 	r.fbo = gl.GenFramebuffer()
 	gl.BindFramebuffer(glgpu.GLFramebuffer, r.fbo)
 	gl.FramebufferTexture2D(glgpu.GLFramebuffer, glgpu.GLColorAttachment0, glgpu.GLTexture2D, r.color, 0)
 	if depth := r.cfg.DepthFormat; depth.IsDepth() {
 		r.depth = makeTex(depth)
+		if err := outOfMemory(); err != nil {
+			return err
+		}
 		attach := uint32(glgpu.GLDepthAttachment)
 		if depth == driver.GPUFormatDepth24PlusStencil8 {
 			attach = glgpu.GLDepthStencilAttach
@@ -1228,10 +1250,10 @@ func (r *wglRunner) rebuildSurface(w, h int32) error {
 		return fmt.Errorf("OpenGL could not make the %dx%d surface (framebuffer status %#x)", r.width, r.height, status)
 	}
 	if r.cfg.SampleCount == 4 && r.gl.Features().MSAA4x {
-		_ = r.msaa.Ensure(gl, r.width, r.height, 4, driver.GPUFormatRGBA8Unorm, r.cfg.DepthFormat)
+		_ = r.msaa.Ensure(r.gl, r.width, r.height, 4, driver.GPUFormatRGBA8Unorm, r.cfg.DepthFormat)
 		gl.BindFramebuffer(glgpu.GLFramebuffer, r.fbo)
 	}
-	return nil
+	return outOfMemory()
 }
 
 func (r *wglRunner) stop() {
@@ -1270,6 +1292,7 @@ func (r *wglRunner) Resize(width, height uint32) {
 				ErrorCode:  driver.GPUErrorFailed,
 				Message:    err.Error(),
 			})
+			r.checkMemory()
 			return
 		}
 		r.emit(&driver.GPUEvent{
@@ -1318,8 +1341,16 @@ func (r *wglRunner) run(frame driver.GPUFrame) {
 	for _, batch := range r.gl.DrainTimings(false) {
 		r.emit(&driver.GPUEvent{Kind: driver.GPUEventPassTimings, Generation: r.gl.Generation(), PassTimings: batch})
 	}
-	if r.onPresent != nil && glgpu.FrameHasSwapchainPass(frame) {
+	if r.checkMemory(); !r.lost && r.onPresent != nil && glgpu.FrameHasSwapchainPass(frame) {
 		r.presentSwapchain()
+	}
+}
+
+// checkMemory reports the device lost once OpenGL ran out of memory.
+func (r *wglRunner) checkMemory() {
+	if !r.lost && r.gl.RanOutOfMemory() {
+		r.lost = true
+		r.emit(&driver.GPUEvent{Kind: driver.GPUEventDeviceLost, Generation: r.gl.Generation(), LostReason: driver.GPULostOutOfMemory, Message: "OpenGL ran out of memory"})
 	}
 }
 

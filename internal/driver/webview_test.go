@@ -137,6 +137,21 @@ func TestWebEvaluateScriptsHoldSource(t *testing.T) {
 	}
 }
 
+// A page picks its message's length, which must leave a dialog's buttons on the screen.
+func TestWebDialogTextIsCutShort(t *testing.T) {
+	for _, c := range []struct{ text, want string }{
+		{"", ""},
+		{"Delete the file?\nIt is gone for good.", "Delete the file?\nIt is gone for good."},
+		{strings.Repeat("é", 1000), strings.Repeat("é", 1000)},
+		{strings.Repeat("é", 1001), strings.Repeat("é", 1000) + "…"},
+		{strings.Repeat("a\n", 30), strings.TrimSuffix(strings.Repeat("a\n", 20), "\n") + "…"},
+	} {
+		if got := WebDialogText(c.text); got != c.want {
+			t.Errorf("WebDialogText(%q) = %q, want %q", c.text, got, c.want)
+		}
+	}
+}
+
 func TestNavigableHoldsPageSchemes(t *testing.T) {
 	base := WebConfig{Restricted: true, Hosts: "ok.com", SchemeHandlers: map[string]WebSchemeHandler{"app": nil}}
 	for _, c := range []struct {
@@ -286,4 +301,40 @@ func TestWebDownloadDecisions(t *testing.T) {
 	}
 	// Late answer after timeout must not block.
 	d.Answer(WebDownloadDecision{ID: "dl-timeout", Path: "/tmp/late.pdf"})
+}
+
+func TestHostCoversRefusesEmptySubdomainLabels(t *testing.T) {
+	for _, c := range []struct {
+		pattern, host string
+		want          bool
+	}{
+		{"*.shop.example", "a.shop.example", true},
+		{"*.shop.example", "a.b.shop.example", true},
+		{"*.shop.example", "shop.example", false},
+		{"*.shop.example", "evilshop.example", false},
+		{"*.shop.example", ".shop.example", false},
+		{"*.shop.example", "..shop.example", false},
+		{"*.shop.example", "a..shop.example", false},
+		{"*.shop.example", ".a.shop.example", false},
+		{"*.shop.example", "a.b..shop.example", false},
+		{"*.shop.example", "*.shop.example", true},
+		{"*", "anything.example", true},
+		{"shop.example", "shop.example", true},
+	} {
+		if got := HostCovers(c.pattern, c.host); got != c.want {
+			t.Errorf("HostCovers(%q, %q) = %v, want %v", c.pattern, c.host, got, c.want)
+		}
+	}
+	for _, bad := range []string{".shop.example", "..shop.example", "a..shop.example", ".a.shop.example"} {
+		if AllowsHost([]string{"*.shop.example"}, bad) {
+			t.Errorf("AllowsHost([*.shop.example], %q) = true, want false", bad)
+		}
+	}
+	if !AllowsHost([]string{"*.shop.example"}, "a.b.shop.example.") {
+		t.Error("AllowsHost should accept valid trailing-dot subdomain")
+	}
+	rules := (&WebSubresources{Hosts: []string{"*.shop.example"}}).ContentRules()
+	if !strings.Contains(rules, `([^./:@]+\\.)+shop\\.example`) {
+		t.Errorf("ContentRules wildcard pattern should require non-empty labels, got %s", rules)
+	}
 }

@@ -43,6 +43,47 @@ func TestTouchesReachTheViewsAroundTheFinger(t *testing.T) {
 	}
 }
 
+func TestElementResponderPropReportsTouchResponder(t *testing.T) {
+	var el *Element
+	h := newHost(t, Size{Width: 200, Height: 200}, func(cx *Scope) Node {
+		el = NewElementOf(cx, ElementView)
+		el.SetProps(PropTestID("view"), PropResponder(&Responder{Claims: []TouchClaim{{}}}))
+		return el
+	})
+	h.commit()
+	if !h.find("view").props.TouchResponder {
+		t.Error("a responder with claims set by its prop is not reported")
+	}
+	el.SetProps(PropResponder(nil))
+	h.commit()
+	if h.find("view").props.TouchResponder {
+		t.Error("the responder is still reported once its prop is cleared")
+	}
+}
+
+func TestViewPropsReportTouchResponders(t *testing.T) {
+	h := newHost(t, Size{Width: 200, Height: 200}, func(cx *Scope) Node {
+		return View{Children: []Node{
+			View{TestID: "responder", Responder: &Responder{Claims: []TouchClaim{{}}}},
+			View{TestID: "observer", OnTouch: func(TouchEvent) {}},
+			View{TestID: "empty", Responder: &Responder{}},
+		}}
+	})
+	h.commit()
+	for _, tc := range []struct {
+		id   string
+		want bool
+	}{
+		{"responder", true},
+		{"observer", false},
+		{"empty", false},
+	} {
+		if got := h.find(tc.id).props.TouchResponder; got != tc.want {
+			t.Errorf("%s TouchResponder = %v, want %v", tc.id, got, tc.want)
+		}
+	}
+}
+
 func TestTheResponderIsNegotiatedAsReactNativeDoes(t *testing.T) {
 	var log []string
 	responder := func(name string, claims []TouchClaim) *Responder {
@@ -106,6 +147,32 @@ func TestAResponderThatKeepsTheTouchesRejectsAClaim(t *testing.T) {
 	h.tree.Dispatch(finger(GestureChanged, Point{X: 20, Y: 40}, 16))
 	if want := []string{"inner grant", "outer reject"}; !slices.Equal(log, want) {
 		t.Fatalf("log %q, want %q", log, want)
+	}
+}
+
+// A platform may lose the end of a touch, such as a button let go outside the
+// window: the next press is a touch of its own and ends nothing.
+func TestAPressEndsAResponderWhoseReleaseWasLost(t *testing.T) {
+	var log []string
+	say := func(what string) func(ResponderEvent) {
+		return func(ResponderEvent) { log = append(log, what) }
+	}
+	h := newHost(t, Size{Width: 200, Height: 200}, func(cx *Scope) Node {
+		return View{Children: []Node{
+			View{TestID: "handle", Style: Style{Height: Pt(50)}, Responder: &Responder{Claims: []TouchClaim{{OnMove: true}}, Keep: true,
+				OnGrant: say("grant"), OnStart: say("start"), OnMove: say("move"), OnRelease: say("release"), OnTerminate: say("terminate")}},
+			View{Style: Style{Height: Pt(50)}, OnTouch: func(e TouchEvent) { log = append(log, fmt.Sprintf("below %v", e.Phase)) }}}}
+	})
+	h.commit()
+	h.tree.Dispatch(finger(GestureBegan, Point{X: 20, Y: 20}, 0))
+	h.tree.Dispatch(finger(GestureChanged, Point{X: 20, Y: 60}, 16))
+	h.tree.Dispatch(finger(GestureBegan, Point{X: 20, Y: 70}, 900))
+	h.tree.Dispatch(finger(GestureEnded, Point{X: 20, Y: 70}, 950))
+	if want := []string{"grant", "move", "terminate", "below 1", "below 3"}; !slices.Equal(log, want) {
+		t.Fatalf("log = %q, want %q", log, want)
+	}
+	if h.find("handle").states&statePressed != 0 {
+		t.Fatal("the handle is still held pressed")
 	}
 }
 
@@ -1094,4 +1161,26 @@ func TestTouchStopPropagationBoundsResponderNegotiation(t *testing.T) {
 			t.Fatalf("active outer responder with child bubble stop: log = %v, want %v", outerActiveLog, want)
 		}
 	})
+}
+
+// The platform hears whether a view's touches are only watched: a tooltip's always, a handler's as TouchPassive says, a responder's never.
+func TestTouchPassiveProps(t *testing.T) {
+	hear := func(TouchEvent) {}
+	want := map[string]bool{"tip": true, "tip-handler": false, "passive": true, "handler": false, "responder": false, "plain": false}
+	h := newHost(t, Size{Width: 100, Height: 100}, func(*Scope) Node {
+		return View{Children: []Node{
+			View{TestID: "tip", Tooltip: Text{Content: "tip"}},
+			View{TestID: "tip-handler", Tooltip: Text{Content: "tip"}, OnTouch: hear},
+			View{TestID: "passive", TouchPassive: true, OnTouch: hear},
+			View{TestID: "handler", OnTouch: hear},
+			View{TestID: "responder", TouchPassive: true, Responder: &Responder{}},
+			View{TestID: "plain"},
+		}}
+	})
+	props := propsOf(h.commit())
+	for id, passive := range want {
+		if got := props[h.find(id).id].TouchPassive; got != passive {
+			t.Errorf("%s: TouchPassive = %v, want %v", id, got, passive)
+		}
+	}
 }

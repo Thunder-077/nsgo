@@ -1768,13 +1768,14 @@ func looks(v *nsgotest.View, drawings bool) []string {
 			Stops any
 		}
 		var ops []paint
-		for _, op := range v.Ops {
+		for i := range v.Ops {
+			op := &v.Ops[i]
 			if !drawings {
 				break
 			}
 			p := paint{Kind: op.Kind, Color: op.Color}
-			if op.Gradient != nil {
-				p.Stops = op.Gradient.Stops
+			if g := v.Drawing.OpGradient(op); g != nil {
+				p.Stops = g.Stops
 			}
 			ops = append(ops, p)
 		}
@@ -2154,6 +2155,35 @@ func TestRichEditorDemo(t *testing.T) {
 	if app.Exists("id:rich-editor-content >> text:@Alan Turing") {
 		t.Fatal("undo left the mention")
 	}
+	// With no one to list, Enter is the editor's.
+	app.Press("id:rich-editor-content >> text:Release notes")
+	app.Key("end")
+	app.Type("id:rich >> role:textbox", " @zz")
+	app.Key("enter")
+	app.Type("id:rich >> role:textbox", "next line")
+	app.Find(`id:rich-editor-content >> text:"next line"`)
+}
+
+func TestRichEditorDemoFolds(t *testing.T) {
+	app := startDesktop(t)
+	open(app, "RichEditor")
+	const line = `id:rich-editor-content >> text:"Press the arrow before a summary line to open or close it. Folds hold any blocks:"`
+	app.Find("id:rich-editor-content >> text:What a fold hides")
+	if app.Exists(line) {
+		t.Fatal("a closed fold shows its content")
+	}
+	app.Press("id:rich-editor-details-marker")
+	app.Find(line)
+	// The handle that drags the caret's block leaves the marker, and a
+	// task's checkbox, free to press.
+	for text, id := range map[string]string{"What a fold hides": "id:rich-editor-details-marker", "Undo groups what you type by time": "role:checkbox >> nth=0"} {
+		app.Press("id:rich-editor-content >> text:" + text)
+		app.Settle()
+		handle, target := pageBounds(app.Find("role:button Drag to move the block")), pageBounds(app.Query(id)[0])
+		if handle.Origin.X+handle.Size.Width > target.Origin.X || handle.Origin.Y+handle.Size.Height < target.Origin.Y || handle.Origin.Y > target.Origin.Y+target.Size.Height {
+			t.Fatalf("the handle at %+v is not beside %s at %+v", handle, id, target)
+		}
+	}
 }
 
 func TestRichEditorDemoDragsBlocks(t *testing.T) {
@@ -2176,6 +2206,30 @@ func TestRichEditorDemoDragsBlocks(t *testing.T) {
 	}
 }
 
+func TestRichEditorDemoDragsBlocksLive(t *testing.T) {
+	app := startDesktop(t)
+	open(app, "RichEditor")
+	const heading = "id:rich-editor-content >> text:Release notes"
+	app.Press(heading)
+	app.Settle()
+	was := app.Find(heading).Frame.Origin.Y
+	f := app.Touch("role:button Drag to move the block", core.Point{X: 7, Y: 10})
+	f.Move(core.Point{X: 7, Y: 50})
+	f.Move(core.Point{X: 7, Y: 100})
+	if !app.Exists("id:rich-editor-drag-preview >> text:Release notes") || !app.Exists("id:rich-editor-drop-cursor") {
+		t.Fatal("the drag shows no preview or no line")
+	}
+	app.Key("escape")
+	if app.Exists("id:rich-editor-drag-preview") {
+		t.Fatal("Escape leaves the preview")
+	}
+	f.Lift()
+	app.Press(heading)
+	if got := app.Find(heading).Frame.Origin.Y; got != was {
+		t.Fatalf("a cancelled drag, or a press after it, moved the heading to %v", got)
+	}
+}
+
 func TestRichEditorDemoOnPhones(t *testing.T) {
 	app := startPhone(t)
 	openPhone(app, "RichEditor")
@@ -2191,23 +2245,94 @@ func TestRichEditorDemoOnPhones(t *testing.T) {
 func TestRichEditorDemoGrowsWithItsText(t *testing.T) {
 	app := startDesktop(t)
 	open(app, "RichEditor")
-	height := func() core.Points { return app.Find("id:rich-reply").Frame.Size.Height }
+	app.Press("role:tab Empty")
+	app.Find("id:rich >> text:Write something…")
+	app.Press("role:tab Auto")
+	height := func() core.Points { return app.Find("id:rich").Frame.Size.Height }
 	empty := height()
-	app.Press("id:rich-reply >> id:rich-editor-content")
-	app.Type("id:rich-reply >> role:textbox", "one")
+	app.Press("id:rich >> id:rich-editor-content")
+	app.Type("id:rich >> role:textbox", "one")
 	if got := height(); got != empty || got > 60 {
 		t.Fatalf("one line is %v tall, empty %v", got, empty)
 	}
 	app.Key("enter")
-	app.Type("id:rich-reply >> role:textbox", "two")
+	app.Type("id:rich >> role:textbox", "two")
 	if got := height(); got <= empty {
 		t.Fatalf("two lines are %v tall, one %v", got, empty)
 	}
-	for range 6 {
+	for range 12 {
 		app.Key("enter")
 	}
-	if got := height(); got != 120 {
-		t.Fatalf("eight lines are %v tall, want the 120 it stops at", got)
+	if got := height(); got != 240 {
+		t.Fatalf("many lines are %v tall, want the 240 of MaxHeight", got)
+	}
+}
+
+func TestRichEditorDemoOptions(t *testing.T) {
+	app := startDesktop(t)
+	open(app, "RichEditor")
+	const menu = "id:rich-editor-bubble-menu"
+	title := "id:rich-editor-content >> text:Release notes"
+
+	// Text selected shows the menu, whose buttons follow the selection as
+	// the toolbar's do.
+	app.Press(title)
+	app.Key("home")
+	app.Type("id:rich >> role:textbox", "Next ")
+	if app.Exists(menu) {
+		t.Fatal("the bubble menu shows without a selection")
+	}
+	app.Key("shift+end")
+	app.Press(menu + " >> role:button Italic")
+	for _, bar := range []string{menu, "id:rich-toolbar"} {
+		if !app.Find(bar + " >> role:button Italic").Props.Selected {
+			t.Fatalf("Italic does not show in %s", bar)
+		}
+	}
+	above := app.Find(menu).Frame.Origin.Y
+	app.Press("role:tab Below")
+	app.Settle()
+	if below := app.Find(menu).Frame.Origin.Y; below <= above {
+		t.Fatalf("the menu is at %v below the selection, %v above it", below, above)
+	}
+
+	// What makes another session keeps what was written.
+	app.Press("role:switch FullWidth")
+	app.Find("id:rich-editor-content >> text:Next Release notes")
+	app.Press("role:switch FullWidth")
+	app.Press("role:switch Markdown")
+	if !strings.Contains(strings.Join(app.Texts(), "\n"), "# ") {
+		t.Fatal("the document's Markdown does not show")
+	}
+	app.Press("role:switch Markdown")
+
+	app.Press("role:switch Editable")
+	app.Press("id:rich-editor-content >> text:Next Release notes")
+	app.Key("shift+end")
+	if app.Exists(menu) || !app.Find("id:rich-toolbar >> role:button Bold").Props.Disabled {
+		t.Fatal("a read-only editor offers its commands")
+	}
+	const handle = "id:rich-editor-block-handle"
+	if app.Exists(handle) {
+		t.Fatal("a read-only editor offers to drag its blocks")
+	}
+	app.Press("role:switch Editable")
+	app.Find(handle)
+	app.Press("role:switch BlockHandle")
+	if app.Exists(handle) {
+		t.Fatal("the handle stays when it is off")
+	}
+	app.Press("role:switch BlockHandle")
+
+	radius := func() any { return app.Query("id:rich-editor-task-checkbox")[0].Style.CornerRadius }
+	was := radius()
+	app.Press("role:switch Styles")
+	if radius() == was {
+		t.Fatal("Styles leaves the checkboxes as they are")
+	}
+	app.Press("role:switch Toolbar")
+	if app.Exists("id:rich-toolbar") {
+		t.Fatal("the toolbar stays when it is off")
 	}
 }
 
@@ -2449,4 +2574,14 @@ func TestListsTabsAndSidebarSearchKeepHeight(t *testing.T) {
 	if got := app.Find("id:grid").Frame.Size.Height; got < 300 {
 		t.Fatalf("Lists grid height = %v, want >= 300", got)
 	}
+}
+
+// pageBounds is where v is in the window.
+func pageBounds(v *nsgotest.View) core.Bounds {
+	b := v.Frame
+	for p := v.Parent; p != nil; p = p.Parent {
+		b.Origin.X += p.Frame.Origin.X - p.Offset.X
+		b.Origin.Y += p.Frame.Origin.Y - p.Offset.Y
+	}
+	return b
 }

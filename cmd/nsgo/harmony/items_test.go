@@ -31,7 +31,7 @@ var unsupportedItems = map[string]string{
 	"platform limits": `ItemPickScreenColor
 		ItemSpeech ItemCanInstallPackages ItemInstallSettings
 		ItemInputSource
-		ItemNativeCommand ItemBlockNative ItemShader ItemShaderInput
+		ItemNativeCommand ItemShader ItemShaderInput
 		ItemShaderTransition ItemGPU`,
 	"accessibility":            `ItemAccessibilityFocus ItemTreeOrder`,
 	"notifications and badges": `ItemBadge ItemCloseNotification ItemHaptic`,
@@ -61,7 +61,7 @@ var unsupportedItems = map[string]string{
 // unsupportedEvents are the events no HarmonyOS code reads or dispatches.
 var unsupportedEvents = map[string]string{
 	"pointers, gestures and drops": `EventMouseDown EventMouseEnter EventMouseLeave EventMouseMove EventMouseUp
-		EventPan EventPinch EventRotation EventWheel EventVirtualScroll EventPressOutside
+		EventPan EventPinch EventRotation EventWheel EventVirtualScroll
 		EventContextMenu EventFileDragEnter EventFileDragLeave EventFileDrop EventDragFilesEnd
 		EventViewDrag EventValueDragEnter EventValueDragMove EventValueDragLeave EventValueDrop EventDragSessionEnd
 		EventPointerDelta EventPointerUnlocked EventAuxClick`,
@@ -84,7 +84,7 @@ var unsupportedEvents = map[string]string{
 	"mini programs only": `EventMiniProgramSignIn`,
 	// Services main added after this target, which no HarmonyOS kit answers here yet.
 	"services added since": `EventOpenLinks EventShared EventPurchase
-		EventPurchaseUpdate EventSpeak EventGPU EventSavePreflight EventDiscovery EventEditAction EventAgeRange EventWebDownloadStart EventBackgroundTimeExpired`,
+		EventPurchaseUpdate EventSpeak EventGPU EventSavePreflight EventDiscovery EventEditAction EventAgeRange EventWebDownloadStart EventBackgroundTimeExpired EventWebFullScreen`,
 	// The app hears neither: the core sends no audio where the environment
 	// says none, and asks about a quit only where the platform ends apps
 	// itself.

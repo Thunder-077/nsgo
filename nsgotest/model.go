@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
-	"image"
 	"maps"
 	"math"
 	"os"
@@ -12,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -99,8 +99,10 @@ type View struct {
 	held      *driver.MountItem
 	// Screen is a screen's system header, sent where the environment
 	// has HeaderHeight; Modal a modal's config.
-	Screen       ScreenConfig
-	hasScreen    bool
+	Screen    ScreenConfig
+	hasScreen bool
+	// barPlace is where the platform's bar has a header view, nil headless.
+	barPlace     *barPlace
 	screenInsets *driver.Edges
 	// Synthetic views exposing a native header search field (Screen.Search) to headless selectors and steps.
 	searchField    *View
@@ -156,11 +158,26 @@ func (v *View) clamp(p driver.Point) driver.Point {
 	return p
 }
 
+// barPlace is where a target's system bar has a header view: the surface point of its top left while shown. err is why the platform could not say.
+type barPlace struct {
+	at    driver.Point
+	shown bool
+	err   error
+}
+
+// headerViews are the views of screen v that a system header holds, each a layout root the platform places.
+func (v *View) headerViews() [3]driver.NodeID {
+	return [3]driver.NodeID{v.Screen.Left, v.Screen.Right, v.Screen.TitleView}
+}
+
 // placed is v's frame where it shows: its layout frame, moved by its sticky
 // shift (2D when Pinned) while it is a sticky cell pinned there, as the
-// platforms move it.
+// platforms move it, or where the platform's bar has it.
 func (v *View) placed() driver.Bounds {
 	b := v.Frame
+	if v.barPlace != nil && v.barPlace.shown {
+		b.Origin = v.barPlace.at
+	}
 	if p := v.Parent; p != nil && p.Kind == KindScroll && len(p.Sticky) > 0 {
 		shift := p.StickyShiftPoint(v.ID)
 		b.Origin.X += shift.X
@@ -1324,6 +1341,18 @@ func (a *App) apply(b *driver.MountBatch) {
 				files = a.PickFiles(pick)
 			}
 			a.post(driver.Event{Kind: driver.EventFiles, Count: it.Count, Data: files})
+		case driver.ItemPickMedia:
+			pick := mediaPick(*it.Media())
+			a.MediaPicks = append(a.MediaPicks, pick)
+			if a.target != nil {
+				// The target's engine asks targetOptions' PickMedia.
+				break
+			}
+			var files []driver.File
+			if a.PickMedia != nil {
+				files = a.PickMedia(pick)
+			}
+			a.post(driver.Event{Kind: driver.EventFiles, Count: it.Count, Data: files})
 		case driver.ItemPickDirectories:
 			pick := directoryPick(*it.Directories())
 			a.DirectoryPicks = append(a.DirectoryPicks, pick)
@@ -1382,12 +1411,14 @@ func (a *App) apply(b *driver.MountBatch) {
 			a.answerSavePreflight(it)
 		case driver.ItemOpenFile:
 			a.OpenedFiles = append(a.OpenedFiles, *it.Open())
+			answer, _ := a.answerer(it.Count)
 			opened := a.OpenFile == nil || a.OpenFile(*it.Open())
-			a.post(driver.Event{Kind: driver.EventFiles, Count: it.Count, Finished: opened})
+			answer(driver.Event{Kind: driver.EventFiles, Count: it.Count, Finished: opened})
 		case driver.ItemRevealFile:
 			a.RevealedFiles = append(a.RevealedFiles, it.Open().Path)
+			answer, _ := a.answerer(it.Count)
 			ok := a.RevealFile == nil || a.RevealFile(it.Open().Path)
-			a.post(driver.Event{Kind: driver.EventFiles, Count: it.Count, Finished: ok})
+			answer(driver.Event{Kind: driver.EventFiles, Count: it.Count, Finished: ok})
 		case driver.ItemRecentFile:
 			if it.On {
 				a.RecentFiles = nil
@@ -1397,6 +1428,7 @@ func (a *App) apply(b *driver.MountBatch) {
 			}
 		case driver.ItemTrashFile:
 			a.TrashedFiles = append(a.TrashedFiles, it.Open().Path)
+			answer, _ := a.answerer(it.Count)
 			ev := driver.Event{Kind: driver.EventFiles, Count: it.Count}
 			if a.TrashFile == nil {
 				ev.Finished = true
@@ -1407,7 +1439,7 @@ func (a *App) apply(b *driver.MountBatch) {
 			} else {
 				ev.Finished, ev.Data = true, path
 			}
-			a.post(ev)
+			answer(ev)
 		case driver.ItemInstallPackage:
 			// macOS installs only in a direct build that reads the release manifest; its App Store builds have no installer.
 			installs := a.env != nil && !a.env.Simulated && (a.env.OS == core.OSAndroid || a.env.OS == core.OSLinux || a.env.OS == core.OSWindows || a.env.OS == core.OSMacOS && a.updater.ReadsManifest)
@@ -1452,13 +1484,7 @@ func (a *App) apply(b *driver.MountBatch) {
 					a.post(driver.RenderDrawingResult(it.Count, nil, errors.New("nsgotest: no drawing")))
 					break
 				}
-				var img *image.RGBA
-				var err error
-				if a.RenderDrawing != nil {
-					img, err = a.RenderDrawing(req.Drawing, req.Size, req.Scale)
-				} else {
-					img, err = Render(req.Drawing, req.Size, req.Scale)
-				}
+				img, err := a.renderDrawing(req.Drawing, req.Size, req.Scale)
 				if errors.Is(err, ErrNoPlayer) {
 					a.post(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDrawingRenderer})
 				} else {
@@ -1684,9 +1710,10 @@ func (a *App) apply(b *driver.MountBatch) {
 			}
 		}
 	}
-	if a.target == nil && a.env != nil && (a.env.OS == driver.OSIOS || a.env.OS == driver.OSAndroid) {
+	if a.target == nil {
+		mobile := a.env != nil && (a.env.OS == driver.OSIOS || a.env.OS == driver.OSAndroid)
 		for _, v := range a.views {
-			if v.Focused && v.Kind != KindInput && !a.canFocus(v) {
+			if v.Focused && (v.disabled(nil) || mobile && v.Kind != KindInput && !a.canFocus(v)) {
 				a.setFocus(v, false)
 			}
 		}
@@ -1877,7 +1904,7 @@ func (a *App) canFocus(v *View) bool {
 			shown := a.shown()
 			for _, s := range slices.Backward(shown) {
 				if s.Kind == KindModal {
-					return v.within(s) || v.upTo(func(u *View) bool { return u.Props.Topmost }) != nil
+					return v.within(s) || v.above(s)
 				}
 			}
 			return true
@@ -2324,6 +2351,25 @@ func (a *App) applyClipboard(it *driver.MountItem) {
 	}
 }
 
+// clipboardHTML is the HTML on the test's clipboard beside its text, as a paste reports it, "" once a test sets another text.
+func (a *App) clipboardHTML() string {
+	for _, item := range a.ClipboardItems {
+		var text, html string
+		for _, rep := range item.Representations {
+			switch rep.Type {
+			case "public.utf8-plain-text", "text/plain":
+				text = string(rep.Data)
+			case "public.html", "text/html":
+				html = string(rep.Data)
+			}
+		}
+		if html != "" && text == a.Clipboard {
+			return html
+		}
+	}
+	return ""
+}
+
 // copyAsUser applies a copy the user made, as a step's mod+c does, which a platform does not take for the app's own write: an expiry of the app's leaves it.
 func (a *App) copyAsUser(it *driver.MountItem) {
 	a.applyClipboard(it)
@@ -2463,7 +2509,7 @@ func (a *App) editCommand(v *View, act core.EditAction) {
 			a.insertText(v, "")
 		}
 	case core.EditPaste:
-		p := driver.PasteEvent{Text: a.Clipboard}
+		p := driver.PasteEvent{Text: a.Clipboard, HTML: a.clipboardHTML()}
 		if v.Events.Has(driver.EventPaste) {
 			a.post(driver.Event{Kind: driver.EventPaste, ID: v.ID, Data: &p})
 		}
@@ -2491,7 +2537,7 @@ func (a *App) focusedView() *View {
 	return nil
 }
 
-// giveFocusBack gives the focus back to what had it as the modals the batch closed came, the newest first, when nothing has the focus once the batch is applied and that view is still a stop the focus may reach, as the web's uncover and the desktop and iOS backends do; a focus the app moved meanwhile stays. A newer modal still shown whose remembered view went with a closed one remembers the closed one's instead, as macOS does, so the focus gets back to the page when it closes. Android's host takes the focus itself as a focused view leaves the tree, so the model gives none back there.
+// giveFocusBack gives the focus back to what had it as the modals the batch closed came, the newest first, when nothing has the focus once the batch is applied and that view is still a stop the focus may reach, as the backends do; a focus the app moved meanwhile stays. A newer modal still shown whose remembered view went with a closed one remembers the closed one's instead, as macOS does, so the focus gets back to the page when it closes.
 func (a *App) giveFocusBack(closed []*View) {
 	slices.SortFunc(closed, func(x, y *View) int { return cmp.Compare(y.modalSeq, x.modalSeq) })
 	for _, v := range closed {
@@ -2512,7 +2558,7 @@ func (a *App) giveFocusBack(closed []*View) {
 			}
 			continue
 		}
-		if a.env.OS == driver.OSAndroid || a.focusedView() != nil || a.views[back.ID] != back || !a.canFocus(back) {
+		if a.focusedView() != nil || a.views[back.ID] != back || !a.canFocus(back) {
 			continue
 		}
 		for _, o := range a.views {
@@ -2753,6 +2799,20 @@ func (v *View) localPoint(p driver.Point) driver.Point {
 	return local
 }
 
+// charPoint returns the middle of the character at byte offset i of text view v, in v's coordinates, and false when its layout does not place characters.
+func (v *View) charPoint(i int) (driver.Point, bool) {
+	if v.textLayout == nil || i < 0 || i >= len(v.Text) {
+		return driver.Point{}, false
+	}
+	_, size := utf8.DecodeRuneInString(v.Text[i:])
+	for _, b := range driver.RangeRects(v.textLayout, driver.UTF16Units(v.Text, i), driver.UTF16Units(v.Text, i+size), nil) {
+		if b.Size.Width > 0 && b.Size.Height > 0 {
+			return driver.Point{X: v.textBox.Origin.X + b.Origin.X + b.Size.Width/2, Y: v.textBox.Origin.Y + b.Origin.Y + b.Size.Height/2}, true
+		}
+	}
+	return driver.Point{}, false
+}
+
 // textIndexAt returns the UTF-8 byte offset of the visible span at surface
 // point page in text view v, or -1 outside its spans.
 func (v *View) textIndexAt(page driver.Point) int {
@@ -2846,6 +2906,16 @@ func (v *View) within(o *View) bool {
 	for p := v; p != nil; p = p.Parent {
 		if p == o {
 			return true
+		}
+	}
+	return false
+}
+
+// above reports whether v shows above modal m though it is not in it, as the backends' viewtree.Above does: where their paths to the root part, v's branch comes after m's.
+func (v *View) above(m *View) bool {
+	for p := v; p.Parent != nil && !m.within(p); p = p.Parent {
+		if n := m.upTo(func(u *View) bool { return u.Parent == p.Parent }); n != nil {
+			return slices.Index(p.Parent.Children, p) > slices.Index(p.Parent.Children, n)
 		}
 	}
 	return false
@@ -3146,14 +3216,14 @@ func (a *App) evictCanvasImages(reserve int, pass uint64) {
 	}
 }
 
-// setValue sets field v's text as the app's value, keeping the caret at
-// the end if it was there, as the platforms' fields do.
+// setValue sets field v's text as the app's value, moving the caret as
+// the platforms' fields do.
 func (v *View) setValue(text string) {
-	n := driver.UTF16Len(text)
-	if v.Selection.End >= driver.UTF16Len(v.Text) {
-		v.Selection = driver.TextRange{Start: n, End: n}
+	if text == v.Text {
+		return
 	}
-	v.Selection = driver.TextRange{Start: min(v.Selection.Start, n), End: min(v.Selection.End, n)}
+	at := driver.CaretAfter(v.Text, v.Selection.End, text)
+	v.Selection = driver.TextRange{Start: at, End: at}
 	v.Text = text
 }
 

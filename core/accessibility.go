@@ -221,6 +221,8 @@ func (n *node) sentPropsWith(hasTooltips bool) driver.ViewProps {
 		if n.input != nil && n.input.config.Disabled {
 			p.Disabled = true
 		}
+		// A responder takes the fingers it claims; a tooltip alone only watches for one that rests.
+		p.TouchPassive = n.responder == nil && (p.TouchPassive || n.tip != nil && n.h.touch == nil && n.h.touchCapture == nil)
 		if l := n.labels; l != nil {
 			if l.name != "" {
 				p.Label = l.name
@@ -253,22 +255,99 @@ func (n *node) sentPropsWith(hasTooltips bool) driver.ViewProps {
 		// A tooltip is a visual description of its trigger, never a second screen-reader element or a live announcement.
 		p.Accessible, p.ElementsHidden = driver.AccessibleNo, true
 		p.Role, p.LiveRegion = RoleNone, LiveRegionNone
-	} else if p.Description == "" && n.tooltipDescription != "" {
-		name := p.Label
-		if name == "" {
-			var b strings.Builder
-			if n.text != nil {
-				b.WriteString(driver.ShownText(n.text.text.Text, n.text.text.Spans, n.text.attachmentLabels()))
-			} else {
-				n.appendText(&b)
-			}
-			name = b.String()
+	} else if n.tooltipDescription != "" && (p.Description == "" || n.tooltipNames) {
+		m := tooltipWordMatcher{target: n.tooltipDescription}
+		switch {
+		case p.Label != "":
+			m.feed(p.Label)
+		case n.text != nil:
+			m.feed(driver.ShownText(n.text.text.Text, n.text.text.Spans, n.text.attachmentLabels()))
+		default:
+			n.matchText(&m)
 		}
-		if tooltipWords(name) != tooltipWords(n.tooltipDescription) {
+		if !m.hasWords && n.input != nil {
+			// Backends name a field without a label by its placeholder.
+			m.feed(n.input.config.Placeholder)
+		}
+		if n.tooltipNames && !m.hasWords {
+			// As HTML's title, a tooltip names what nothing else does, such as a button of an icon alone.
+			p.Label = n.tooltipDescription
+		} else if p.Description == "" && !m.equal() {
 			p.Description = n.tooltipDescription
 		}
 	}
+	if n.yielded {
+		// AppKit and the web honor an explicit role even on a view that is no element.
+		p.Role, p.Label, p.Description, p.Hint = RoleNone, "", "", ""
+		p.Accessible, p.Focusable, p.NoFocus = driver.AccessibleNo, false, true
+	}
 	return p
+}
+
+// updateYielding decides for each view that yields to the controls inside it (View.YieldsToControls) whether one is accessible now, as what it holds may come and go after it mounts.
+func (t *Tree) updateYielding() {
+	live := t.yielding[:0]
+	for _, n := range t.yielding {
+		if n.deleted {
+			continue
+		}
+		if n.yields {
+			live = append(live, n)
+		}
+		if on := n.yields && n.holdsControl(); on != n.yielded {
+			n.ownExtra().yielded = on
+			t.touch(n)
+		}
+	}
+	clear(t.yielding[len(live):])
+	t.yielding = live
+}
+
+// isControl reports whether role is one the user acts on.
+func isControl(role Role) bool {
+	switch role {
+	case RoleButton, RoleLink, RoleCheckbox, RoleSwitch, RoleRadio, RoleTab, RoleTextField, RoleSearchField, RoleMenuItem, RoleMenuItemCheckbox, RoleMenuItemRadio, RoleAdjustable, RoleSpinButton, RoleCombobox, RoleOption, RoleTreeItem:
+		return true
+	}
+	return false
+}
+
+// holdsControl reports whether assistive technology would offer a control inside n.
+func (n *node) holdsControl() bool {
+	for _, c := range n.children {
+		if c.deleted || c.hoist != nil || c.tooltipOwner != nil || c.props.ElementsHidden || c.style.Display == DisplayNone || c.style.Visibility == VisibilityHidden {
+			continue
+		}
+		if c.kind != 0 && c.props.Accessible != driver.AccessibleNo &&
+			(c.input != nil || c.takesPresses() || c.props.Focusable || isControl(c.props.Role) || c.props.Actions != nil && len(*c.props.Actions) > 0) || c.holdsControl() {
+			return true
+		}
+	}
+	return false
+}
+
+// matchText feeds the assistive text inside n into m in the same order as
+// appendText, stopping early once m has already seen a mismatching word.
+func (n *node) matchText(m *tooltipWordMatcher) {
+	for _, c := range n.children {
+		if m.mismatch {
+			return
+		}
+		if c.deleted || c.style.Display == DisplayNone || c.props.ElementsHidden {
+			continue
+		}
+		var s string
+		switch {
+		case c.props.Label != "":
+			s = c.props.Label
+		case c.text != nil:
+			s = driver.ShownText(c.text.text.Text, c.text.text.Spans, c.text.attachmentLabels())
+		}
+		if s != "" && m.feed(s) {
+			continue
+		}
+		c.matchText(m)
+	}
 }
 
 // appendText appends the text of the texts inside n that assistive

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/nsgo-dev/nsgo/internal/testhost"
 )
 
 // TestTouchOcclusionJava compiles and runs TouchOcclusion.java against
@@ -33,6 +35,7 @@ func TestTouchOcclusionJava(t *testing.T) {
 // ScrollEdges.java wire frontmost down-hit path gating, Group foreground
 // sibling occlusion, and zero-opacity pass-through even on hosts without a JDK.
 func TestTouchOcclusionWiredInAndroidRuntime(t *testing.T) {
+	testhost.RequireSource(t)
 	nsgoView, err := os.ReadFile(filepath.Join("java", "dev", "oneo", "nsgo", "NsgoView.java"))
 	if err != nil {
 		t.Fatal(err)
@@ -40,6 +43,7 @@ func TestTouchOcclusionWiredInAndroidRuntime(t *testing.T) {
 	src := string(nsgoView)
 	for _, want := range []string{
 		"downHit = touchHit(this, e.getX(idx), e.getY(idx));",
+		"Node hit = p == null ? null : touchHit(header, p[0], p[1]);",
 		"private boolean onDownHitPath(View view)",
 		"private boolean allowLeafDispatch(View view, MotionEvent e)",
 		"TouchOcclusion.isOpaqueForHit(view instanceof Layer, view.getAlpha())",

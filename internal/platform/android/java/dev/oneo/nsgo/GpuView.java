@@ -28,6 +28,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -41,6 +42,9 @@ import java.util.concurrent.Executors;
  * frames off-commit over Protocol.EXT_GPU_FRAME; this view manages retained GL
  * buffers, textures, samplers, bind groups, pipelines, VAOs, and offscreen FBOs,
  * and reports lifecycle, resize, error, and readback events over Protocol.GPU_EVENT.
+ * A frame carrying a done token is answered over Protocol.GPU_FRAME_DONE once a
+ * fence sync placed after its commands has signaled, or at once if it was dropped,
+ * so gpu.FrameFence waits for the GPU and bounds the frames in flight.
  */
 final class GpuView extends TextureView implements TextureView.SurfaceTextureListener {
     private static final String TAG = "nsgo";
@@ -76,6 +80,8 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
     static final int FORMAT_RGBA32_FLOAT = 23;
     static final int FORMAT_ETC2_RGB8_UNORM_SRGB = 28;
     static final int FORMAT_ETC2_RGBA8_UNORM_SRGB = 29;
+    static final int FORMAT_BC6H_RGB_UFLOAT = 30;
+    static final int FORMAT_BC6H_RGB_FLOAT = 31;
 
     // OpenGL ES compressed texture internal formats.
     static final int GL_COMPRESSED_RGBA_S3TC_DXT1_EXT = 0x83F1;
@@ -84,6 +90,8 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
     static final int GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT = 0x8C4F;
     static final int GL_COMPRESSED_RGBA_BPTC_UNORM_EXT = 0x8E8C;
     static final int GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM_EXT = 0x8E8D;
+    static final int GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT_EXT = 0x8E8E;
+    static final int GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT_EXT = 0x8E8F;
     static final int GL_COMPRESSED_RGB8_ETC2 = 0x9274;
     static final int GL_COMPRESSED_SRGB8_ETC2 = 0x9275;
     static final int GL_COMPRESSED_RGBA8_ETC2_EAC = 0x9278;
@@ -157,6 +165,10 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
     // driver.GPUFrontFace
     static final int FRONT_CCW = 0;
     static final int FRONT_CW = 1;
+
+    // ROWS_UNIFORM is glsl.RowsUniform, and ROWS_DOWN its value in a pass that draws into a texture: every texture holds its top row first, whether a pass drew it or an upload or a compute pass wrote it, while the surface keeps OpenGL's order, bottom row first.
+    private static final String ROWS_UNIFORM = "nsgo_rows";
+    private static final int ROWS_DOWN = -1;
 
     // driver.GPUCullMode
     static final int CULL_NONE = 0;
@@ -338,7 +350,6 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
         final boolean isDepth;
         final boolean isCompressed;
         final boolean isRenderbuffer;
-        boolean rendered;
 
         TextureObj(int glId, int target, int width, int height, int layers, int mipLevels, int sampleCount,
                 int format, int internalFormat, int pixelFormat, int pixelType, int bpp,
@@ -543,6 +554,7 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
     private static final class PipelineObj {
         final int program;
         final int vao;
+        final int rowsLoc;
         final UniformBlockSlot[] uniformBlocks;
         final StorageBufferSlot[] storageBuffers;
         final StorageImageSlot[] storageImages;
@@ -558,13 +570,14 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
         final float depthBiasSlopeScale;
         final ColorTarget[] targets;
 
-        PipelineObj(int program, int vao, UniformBlockSlot[] uniformBlocks, StorageBufferSlot[] storageBuffers,
+        PipelineObj(int program, int vao, int rowsLoc, UniformBlockSlot[] uniformBlocks, StorageBufferSlot[] storageBuffers,
                 StorageImageSlot[] storageImages, SamplerPair[] samplerPairs,
                 VertexBufferLayout[] vertexBuffers, int glTopology, int glFrontFace, int cullMode,
                 boolean depthEnabled, boolean depthWrite, int glDepthCompare, int depthBias, float depthBiasSlopeScale,
                 ColorTarget[] targets) {
             this.program = program;
             this.vao = vao;
+            this.rowsLoc = rowsLoc;
             this.uniformBlocks = uniformBlocks;
             this.storageBuffers = storageBuffers;
             this.storageImages = storageImages;
@@ -585,6 +598,7 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
     private final int surfaceId;
     private final int viewId;
     private final Reporter reporter;
+    private final Reporter frameDone;
     private volatile boolean destroyed;
 
     // View configuration from ItemGPU.
@@ -613,6 +627,10 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
     private int readFbo;
     private int drawFbo;
     private int maxAttachedColors;
+    // Frames run whose fence syncs the GPU has yet to pass, oldest first, each {sync, done token} (GL thread only).
+    private final ArrayDeque<long[]> pendingFences = new ArrayDeque<>();
+    private boolean fencePollPosted;
+    private final Runnable fencePoll = this::pollFencesLater;
 
     private final Map<Long, BufferObj> buffers = new HashMap<>();
     private final Map<Long, TextureObj> textures = new HashMap<>();
@@ -622,11 +640,12 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
     private final Map<Long, PipelineObj> pipelines = new HashMap<>();
     private final Map<Long, ComputePipelineObj> computePipelines = new HashMap<>();
 
-    GpuView(Context context, int surfaceId, int viewId, Reporter reporter) {
+    GpuView(Context context, int surfaceId, int viewId, Reporter reporter, Reporter frameDone) {
         super(context);
         this.surfaceId = surfaceId;
         this.viewId = viewId;
         this.reporter = reporter;
+        this.frameDone = frameDone;
         setOpaque(false);
         setSurfaceTextureListener(this);
         activeViews.put(viewKey(surfaceId, viewId), this);
@@ -651,8 +670,21 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
     }
 
     private void enqueueFrame(byte[] payload) {
-        if (destroyed) return;
+        if (destroyed) {
+            dropped(payload, frameDone);
+            return;
+        }
         ShaderNode.glHandler().post(() -> executeFrame(payload));
+    }
+
+    /** Answers the done token of a frame that no view will run. */
+    static void dropped(byte[] frame, Reporter frameDone) {
+        long token = Protocol.gpuDoneToken(frame);
+        if (token != 0) sendFrameDone(frameDone, token);
+    }
+
+    private static void sendFrameDone(Reporter frameDone, long token) {
+        frameDone.send(ByteBuffer.allocate(8).putLong(token).array());
     }
 
     @Override
@@ -812,6 +844,7 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
         EGLContext context = ShaderNode.eglContext();
         if (s != null && display != null && context != null && context != EGL14.EGL_NO_CONTEXT) {
             if (EGL14.eglMakeCurrent(display, s, s, context)) {
+                completeFences(true);
                 deleteAllGlObjects();
                 EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
             } else {
@@ -821,6 +854,7 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
         } else {
             clearObjectMaps();
         }
+        completeFences(false);
         if (notifyLost && wasReady) {
             emitDeviceLost(lostGen, LOST_DESTROYED, "surface texture destroyed");
         }
@@ -888,34 +922,55 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
         maxAttachedColors = 0;
     }
 
-    /** Executes one encoded Protocol.EXT_GPU_FRAME on the shared GL thread. */
+    /** Executes one encoded Protocol.EXT_GPU_FRAME on the shared GL thread, then answers its done token once the GPU has finished it, or at once if it did not run. */
     private void executeFrame(byte[] payload) {
-        if (destroyed || !ready || eglSurface == null || ShaderNode.glFailed()) return;
+        long token = Protocol.gpuDoneToken(payload);
+        boolean ran = false;
+        try {
+            ran = runFrame(payload);
+        } finally {
+            if (token != 0) {
+                if (ran) {
+                    fenceFrame(token);
+                } else {
+                    sendFrameDone(frameDone, token);
+                }
+            }
+        }
+    }
+
+    /** Runs one encoded frame, reporting whether its commands went to the GL context with this view's surface current. */
+    private boolean runFrame(byte[] payload) {
+        if (destroyed || !ready || eglSurface == null || ShaderNode.glFailed()) return false;
         EGLDisplay display = ShaderNode.eglDisplay();
         EGLContext context = ShaderNode.eglContext();
-        if (display == null || context == null || context == EGL14.EGL_NO_CONTEXT) return;
+        if (display == null || context == null || context == EGL14.EGL_NO_CONTEXT) return false;
         if (eglContextGen != ShaderNode.eglGeneration()) {
             handleContextLost();
-            return;
+            return false;
         }
 
         DataInputStream in = new DataInputStream(new ByteArrayInputStream(payload));
         int maxUnitUsed = 0;
         boolean contextLost = false;
+        boolean current = false;
         try {
             in.readInt(); // surfaceId
             in.readInt(); // viewId
             int frameGen = in.readInt();
-            if (frameGen != 0 && frameGen != generation) return;
-            boolean present = Protocol.flag(in.readUnsignedByte(), 0);
+            if (frameGen != 0 && frameGen != generation) return false;
+            int flags = in.readUnsignedByte();
+            boolean present = Protocol.flag(flags, 0);
+            if (Protocol.flag(flags, 1)) in.readLong(); // done token, read by executeFrame
 
             if (!EGL14.eglMakeCurrent(display, eglSurface, eglSurface, context)) {
                 if (EGL14.eglGetError() == EGL14.EGL_CONTEXT_LOST) {
                     contextLost = true;
                     handleContextLost();
                 }
-                return;
+                return false;
             }
+            current = true;
 
             // 1. Retained resource ops (create, write, destroy; readbacks run after passes and copies).
             int opCount = in.readInt();
@@ -985,6 +1040,63 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
                 restoreSharedContextState(maxUnitUsed);
             }
         }
+        // A lost context has torn this view's surface down, and with it the frames it ran.
+        return current && !contextLost && ready && eglSurface != null;
+    }
+
+    /** Places a fence sync after the frame just run, whose done token is answered once the GPU passes it (GL thread, this view's surface current). */
+    private void fenceFrame(long token) {
+        long sync = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (sync == 0) {
+            // No fence to wait on: the frame's commands are already submitted.
+            sendFrameDone(frameDone, token);
+            return;
+        }
+        // Without a flush the fence might never reach the GPU, and never signal.
+        GLES30.glFlush();
+        pendingFences.addLast(new long[] {sync, token});
+        pollFences();
+    }
+
+    /** Answers the done tokens of the frames whose fences have signaled, in order, and polls again shortly while any remain (GL thread, the shared context current). */
+    private void pollFences() {
+        while (!pendingFences.isEmpty()) {
+            long[] fence = pendingFences.peekFirst();
+            int status = GLES30.glClientWaitSync(fence[0], 0, 0);
+            if (status == GLES30.GL_TIMEOUT_EXPIRED) break;
+            // GL_ALREADY_SIGNALED or GL_CONDITION_SATISFIED, or GL_WAIT_FAILED, after which the fence never reports.
+            pendingFences.pollFirst();
+            GLES30.glDeleteSync(fence[0]);
+            sendFrameDone(frameDone, fence[1]);
+        }
+        if (!pendingFences.isEmpty() && !fencePollPosted) {
+            fencePollPosted = true;
+            ShaderNode.glHandler().postDelayed(fencePoll, 1);
+        }
+    }
+
+    private void pollFencesLater() {
+        fencePollPosted = false;
+        if (pendingFences.isEmpty()) return;
+        EGLDisplay display = ShaderNode.eglDisplay();
+        EGLContext context = ShaderNode.eglContext();
+        boolean alive = ready && eglSurface != null && display != null && context != null
+                && context != EGL14.EGL_NO_CONTEXT && eglContextGen == ShaderNode.eglGeneration();
+        if (alive && (context.equals(EGL14.eglGetCurrentContext())
+                || EGL14.eglMakeCurrent(display, eglSurface, eglSurface, context))) {
+            pollFences();
+        } else {
+            completeFences(false);
+        }
+    }
+
+    /** Answers every pending done token without waiting, as this view's surface or the shared context goes; deleteSyncs when the shared context is current and alive. */
+    private void completeFences(boolean deleteSyncs) {
+        while (!pendingFences.isEmpty()) {
+            long[] fence = pendingFences.pollFirst();
+            if (deleteSyncs) GLES30.glDeleteSync(fence[0]);
+            sendFrameDone(frameDone, fence[1]);
+        }
     }
 
     /** Restores default GL state so ShaderNode shares the EGL context cleanly. */
@@ -1023,6 +1135,8 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
         eglContextGen = 0;
         ready = false;
         clearObjectMaps();
+        // The fences go with the context; their frames will never be reported otherwise.
+        completeFences(false);
         if (s != null && display != null && display != EGL14.EGL_NO_DISPLAY) {
             EGL14.eglDestroySurface(display, s);
         }
@@ -1292,7 +1406,6 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
                         }
                         GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, 0);
                         GLES30.glBindTexture(tex.target, 0);
-                        tex.rendered = false;
                     }
                 }
                 break;
@@ -1583,7 +1696,7 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
 
         int[] vaos = new int[1];
         GLES30.glGenVertexArrays(1, vaos, 0);
-        PipelineObj pipe = new PipelineObj(prog, vaos[0], ubs, sbs, sis, sps, vbs,
+        PipelineObj pipe = new PipelineObj(prog, vaos[0], GLES30.glGetUniformLocation(prog, ROWS_UNIFORM), ubs, sbs, sis, sps, vbs,
                 mapTopology(topology),
                 frontFace == FRONT_CW ? GLES30.GL_CW : GLES30.GL_CCW,
                 cullMode, depthEnabled, depthWrite, glDepthCompare, depthBias, depthBiasSlope,
@@ -1710,7 +1823,8 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
             int mipLevel, int arrayLayer, int rx, int ry, int rw, int rh) {
         flushComputeBarrier();
         int srcW, srcH;
-        boolean flipY = true;
+        // A texture holds its top row first, the surface its bottom row.
+        boolean flipY = readSurface;
         int floatFormat = FORMAT_UNDEFINED;
         if (readSurface) {
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
@@ -1731,7 +1845,6 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
             }
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, readFbo);
             attachTextureToFbo(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, tex, mipLevel, arrayLayer);
-            flipY = tex.rendered;
             if (tex.format == FORMAT_RGBA16_FLOAT || tex.format == FORMAT_RG11B10_FLOAT
                     || tex.format == FORMAT_R32_FLOAT || tex.format == FORMAT_RGBA32_FLOAT) {
                 floatFormat = tex.format;
@@ -1910,7 +2023,6 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
                         GLES30.glBlitFramebuffer(cp.sx, cp.sy, cp.sx + cp.w, cp.sy + cp.h, cp.dx, cp.dy, cp.dx + cp.w, cp.dy + cp.h,
                                 mask, GLES30.GL_NEAREST);
                     }
-                    dst.rendered = src.rendered;
                     GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
                 }
                 break;
@@ -2057,7 +2169,6 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
                 if (tex != null) {
                     attachTextureToFbo(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0 + i,
                             tex, colorMips[i], colorLayers[i]);
-                    tex.rendered = true;
                     drawBufs[i] = GLES30.GL_COLOR_ATTACHMENT0 + i;
                     attachedColors++;
                     if (i == 0) {
@@ -2096,6 +2207,8 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
                 }
             }
         }
+
+        int rows = offscreen ? ROWS_DOWN : passH;
 
         // Default pass viewport, scissor, and clear ops.
         GLES30.glViewport(0, 0, passW, passH);
@@ -2163,7 +2276,7 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
                     float vh = in.readFloat();
                     float minD = in.readFloat();
                     float maxD = in.readFloat();
-                    int glY = Math.round(passH - (vy + vh));
+                    int glY = Math.round(offscreen ? vy : passH - (vy + vh));
                     GLES30.glViewport(Math.round(vx), glY, Math.round(vw), Math.round(vh));
                     GLES30.glDepthRangef(minD, maxD);
                     break;
@@ -2173,7 +2286,7 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
                     int sy = in.readInt();
                     int sw = in.readInt();
                     int sh = in.readInt();
-                    int glY = passH - (sy + sh);
+                    int glY = offscreen ? sy : passH - (sy + sh);
                     GLES30.glEnable(GLES30.GL_SCISSOR_TEST);
                     GLES30.glScissor(sx, glY, Math.max(sw, 0), Math.max(sh, 0));
                     break;
@@ -2182,7 +2295,7 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
                     long pipeId = in.readLong();
                     activePipe = pipelines.get(pipeId);
                     if (activePipe != null) {
-                        applyPipelineState(activePipe);
+                        applyPipelineState(activePipe, rows);
                         bindingsDirty = true;
                         vertexDirty = true;
                     }
@@ -2378,17 +2491,19 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
                 attachTextureToFbo(GLES30.GL_DRAW_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, dst, 0, 0);
                 GLES30.glBlitFramebuffer(0, 0, passW, passH, 0, 0, dst.width, dst.height,
                         GLES30.GL_COLOR_BUFFER_BIT, GLES30.GL_NEAREST);
-                dst.rendered = true;
             }
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0);
         }
         return maxUnitUsed;
     }
 
-    private void applyPipelineState(PipelineObj p) {
+    private void applyPipelineState(PipelineObj p, int rows) {
         GLES30.glUseProgram(p.program);
+        GLES30.glUniform1i(p.rowsLoc, rows);
         GLES30.glBindVertexArray(p.vao);
-        GLES30.glFrontFace(p.glFrontFace);
+        // Mirroring y reverses the winding.
+        boolean clockwise = (p.glFrontFace == GLES30.GL_CW) != (rows == ROWS_DOWN);
+        GLES30.glFrontFace(clockwise ? GLES30.GL_CW : GLES30.GL_CCW);
         if (p.cullMode == CULL_NONE) {
             GLES30.glDisable(GLES30.GL_CULL_FACE);
         } else {
@@ -2600,7 +2715,6 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
                 // A 3D texture binds layered so the shader addresses every depth slice.
                 boolean layered = tex.target == GLES30.GL_TEXTURE_3D;
                 GLES31.glBindImageTexture(si.slot, tex.glId, 0, layered, 0, access, tex.internalFormat);
-                if (access != GLES31.GL_READ_ONLY) tex.rendered = false;
             }
         }
         int maxUnits = 0;
@@ -2998,6 +3112,10 @@ final class GpuView extends TextureView implements TextureView.SurfaceTextureLis
                 return new int[] {GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, 0, 0, 16, 0, 1};
             case FORMAT_BC3_RGBA_UNORM_SRGB:
                 return new int[] {GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT, 0, 0, 16, 0, 1};
+            case FORMAT_BC6H_RGB_UFLOAT:
+                return new int[] {GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT_EXT, 0, 0, 16, 0, 1};
+            case FORMAT_BC6H_RGB_FLOAT:
+                return new int[] {GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT_EXT, 0, 0, 16, 0, 1};
             case FORMAT_BC7_RGBA_UNORM:
                 return new int[] {GL_COMPRESSED_RGBA_BPTC_UNORM_EXT, 0, 0, 16, 0, 1};
             case FORMAT_BC7_RGBA_UNORM_SRGB:

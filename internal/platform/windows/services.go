@@ -7,7 +7,6 @@ import (
 	"math"
 	"slices"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 	"unicode"
@@ -52,9 +51,29 @@ const (
 	contextFromKey = ^uintptr(0) // lParam -1: Shift+F10 or the menu key
 )
 
-// setClipboard puts text on the clipboard and reports whether it did; it does not while another app holds the clipboard open.
+// Another app holds the clipboard only for the moment it reads or writes it, as clipboard managers, remote desktops and virtual machines do right after each change.
+const (
+	clipboardTries = 10
+	clipboardPause = 10 * time.Millisecond
+)
+
+// openClipboard opens the clipboard for the window, trying again for up to a tenth of a second while another app holds it, as .NET's and Chromium's do. closeClipboard closes it.
+func (w *window) openClipboard() error {
+	for try := 1; ; try++ {
+		ok, _, err := openClipboard.Call(w.hwnd)
+		if ok != 0 {
+			return nil
+		}
+		if try == clipboardTries {
+			return err
+		}
+		time.Sleep(clipboardPause)
+	}
+}
+
+// setClipboard puts text on the clipboard and reports whether it did; it does not while another app keeps the clipboard open.
 func (w *window) setClipboard(text string) (ok bool) {
-	if r, _, _ := openClipboard.Call(w.hwnd); r == 0 {
+	if w.openClipboard() != nil {
 		return false
 	}
 	defer closeClipboard.Call()
@@ -81,7 +100,7 @@ func (w *window) setClipboard(text string) (ok bool) {
 
 // clipboard returns the clipboard's text, "" when it holds none.
 func (w *window) clipboard() string {
-	if r, _, _ := openClipboard.Call(w.hwnd); r == 0 {
+	if w.openClipboard() != nil {
 		return ""
 	}
 	defer closeClipboard.Call()
@@ -502,29 +521,13 @@ func (w *window) shortcut(vk, lParam uintptr) bool {
 	if w.isComposingKey(vk) {
 		return false
 	}
-	name := keyName(vk)
+	layout, _, _ := activeKeyboardLayout.Call(0)
+	name := layoutKeyName(vk, layout)
 	if name == "" {
 		return false
 	}
-	ctrl, alt, shift := keyDown(vkControl), keyMessageAlt(lParam), keyDown(vkShift)
-	meta := keyDown(vkLWin) || keyDown(vkRWin)
-	var names []string
-	for _, control := range []string{"mod", "ctrl"} {
-		var parts []string
-		if ctrl {
-			parts = append(parts, control)
-		}
-		if alt {
-			parts = append(parts, "alt")
-		}
-		if shift {
-			parts = append(parts, "shift")
-		}
-		if meta {
-			parts = append(parts, "meta")
-		}
-		names = append(names, strings.Join(append(parts, name), "+"))
-	}
+	w.keyNaming.Saw(layoutChar('A', 0, layout)) // a letter on every layout, so punctuation on a letter's key has its Latin name at once
+	names := w.keyNaming.ShortcutNames(name, positionOfKey(vk, lParam), keyMessageModifiers(lParam), false)
 	if id, consumed := w.keyMatcher.Match(names, w.focusKeyUse(), repeated(lParam), time.Now()); consumed {
 		if id != 0 {
 			w.engine.Dispatch(driver.Event{Kind: driver.EventKey, Count: id})
@@ -562,25 +565,33 @@ func modifiers() driver.Modifiers {
 var keyNames = map[uintptr]string{
 	0x08: "backspace", 0x09: "tab", 0x0D: "enter", 0x1B: "escape", 0x20: "space",
 	0x21: "pageup", 0x22: "pagedown", 0x23: "end", 0x24: "home",
-	0x25: "left", 0x26: "up", 0x27: "right", 0x28: "down", 0x2C: "printscreen", 0x2E: "delete",
+	0x25: "left", 0x26: "up", 0x27: "right", 0x28: "down", 0x2C: "printscreen", 0x2D: "insert", 0x2E: "delete",
 	vkAdd: "+",
 }
 
 // keyName names a virtual key as core.NormalizeKey does, or "" for the
-// modifiers and keys it has no name for.
+// modifiers and keys it has no name for, on the active keyboard layout.
 func keyName(vk uintptr) string {
+	layout, _, _ := activeKeyboardLayout.Call(0)
+	return layoutKeyName(vk, layout)
+}
+
+// layoutKeyName is keyName on a keyboard layout. A layout without Latin letters keeps their virtual keys for its own letters, so there the key has what it types, as driver.DOMKeyName decides.
+func layoutKeyName(vk, layout uintptr) string {
 	switch {
 	case keyNames[vk] != "":
 		return keyNames[vk]
-	case vk >= 'A' && vk <= 'Z', vk >= '0' && vk <= '9':
-		return strings.ToLower(string(rune(vk)))
+	case vk >= 'A' && vk <= 'Z':
+		return driver.DOMKeyName(layoutChar(vk, 0, layout), "Key"+string(rune(vk)), false)
+	case vk >= '0' && vk <= '9':
+		return driver.DOMKeyName(layoutChar(vk, 0, layout), "Digit"+string(rune(vk)), false)
 	case vk >= 0x60 && vk <= 0x69: // the keypad's digits
 		return string(rune('0' + vk - 0x60))
 	case vk >= 0x70 && vk <= 0x87:
 		return "f" + strconv.Itoa(int(vk-0x6F))
 	}
 	// Punctuation, as the keyboard layout types it unshifted.
-	c, _, _ := mapVirtualKeyW.Call(vk, mapvkVKToChar)
+	c, _, _ := keyCodeVirtualKey.Call(vk, mapvkVKToChar, layout)
 	if r := rune(c & 0xffff); c&0x80000000 == 0 && unicode.IsPrint(r) && r != ' ' {
 		return string(unicode.ToLower(r))
 	}
@@ -589,6 +600,11 @@ func keyName(vk uintptr) string {
 
 func hit(v *view, p driver.Point, match func(*view) bool) *view {
 	return viewtree.Hit(v, p, match)
+}
+
+// above reports whether v shows above modal m though it is not in it.
+func above(v, m *view) bool {
+	return viewtree.Above(v, m, func(v *view) *view { return v.parent }, func(v *view) []*view { return v.children })
 }
 
 func viewAt(v *view, p driver.Point, match func(*view) bool) *view {
@@ -642,7 +658,12 @@ func (w *window) pressTarget(at driver.Point) *view {
 	if root == nil {
 		return nil
 	}
-	return viewAt(root, at, func(v *view) bool { return v.events.Has(driver.EventPress) || v.kind == driver.KindInput })
+	return viewAt(root, at, func(v *view) bool {
+		if v.linkText() {
+			return v.linkAt(at)
+		}
+		return v.events.Has(driver.EventPress) || v.kind == driver.KindInput
+	})
 }
 
 // pressOn reports a click at at on v, its press target, with the

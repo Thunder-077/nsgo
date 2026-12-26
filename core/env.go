@@ -38,6 +38,7 @@ type Env struct {
 	screenColor, speech                            *Signal[bool]
 	audio, speak, gamepads                         *Signal[bool]
 	gpu                                            *Signal[bool]
+	canvasShaders                                  *Signal[bool]
 	audioSchedule                                  *Signal[bool]
 	hapticPatterns                                 *Signal[bool]
 	clipboardItems                                 *Signal[bool]
@@ -205,6 +206,7 @@ func newEnv(cx *Scope, app *Env) *Env {
 		speak:                     f(),
 		gamepads:                  f(),
 		gpu:                       f(),
+		canvasShaders:             f(),
 		camera:                    f(),
 		scanCode:                  f(),
 		cameraPreview:             f(),
@@ -591,6 +593,9 @@ func (e *Env) applyGroup(group driver.EnvLazy, v Environment, seed bool) {
 			e.frontmost.Set(v.FrontmostApp)
 		}
 	}
+	if group&driver.EnvLazyCanvasShaders != 0 {
+		setBool(e.canvasShaders, v.CanvasShaders)
+	}
 }
 
 // DeviceName returns the name the user gave the device, such as "Ada's MacBook Pro", as the system's settings show it; it is empty on the web and where the platform keeps it private, as iOS does from apps without Apple's user-assigned device name entitlement.
@@ -785,6 +790,9 @@ func (e *Env) Appearance() Appearance { return e.appearance.Get() }
 
 // FontScale returns the app's text size multiplier, following its host or the system unless SetFontScale overrides it.
 func (e *Env) FontScale() float32 { return e.fontScale.Get() }
+
+// SystemFontScale returns the text size multiplier the system or the host sets, whatever SetFontScale overrides: an app that offers larger text of its own multiplies it by its factor, so the user's setting still counts.
+func (e *Env) SystemFontScale() float32 { return e.systemFontScale.Get() }
 
 // ReduceMotion reports whether the user asked for less motion.
 func (e *Env) ReduceMotion() bool { return e.reduce.Get() }
@@ -1094,7 +1102,8 @@ func (e *Env) LocaleSettings() LocaleSettings { return e.settings.Get() }
 
 // Displays returns the reported displays in screen coordinates. Frame is the
 // whole display, VisibleFrame is the area available to windows, Scale is
-// device pixels per point, and Main marks the primary display. Each display's
+// device pixels per point, and Main marks the primary display, which on Wayland
+// is the first the compositor lists, as it names none. Each display's
 // ID matches the platform identifier (decimal CGDirectDisplayID on macOS, GDI
 // monitor device name on Windows, GDK connector name on Linux), which package
 // screencapture and desktop.SetFullScreen also use. It is empty where the

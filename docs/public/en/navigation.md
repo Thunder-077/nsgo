@@ -25,7 +25,7 @@ return nav.Stack(core.Style{FlexGrow: 1}, func(cx *core.Scope, route string, dep
 })
 ```
 
-On iOS and Android, the system draws the header and its back button. Elsewhere `ui` draws it. UIKit slides pages on iOS. Elsewhere a pushed page slides in from the trailing edge over 300 ms, while the page underneath moves a quarter of the width the other way. A pop shows the page below at once. `ui.NavPage` fills each page with the theme's background, so the page below does not show through. A `base.NavPage` has no background of its own.
+On iOS and Android, the system draws the header and its back button. Elsewhere `ui` draws it. UIKit slides pages on iOS, under a bar that stays in place while its buttons change into the next page's. Elsewhere a pushed page slides in from the trailing edge over 300 ms, while the page underneath moves a quarter of the width the other way. A pop shows the page below at once. `ui.NavPage` fills each page with the theme's background, so the page below does not show through. A `base.NavPage` has no background of its own.
 
 Set `Animation: core.ScreenShared` on the page you push to fade it in and move matching views between pages. Give a thumbnail and its detail view the same `core.View.MatchID`, unique within each page. The same pair moves back on pop, and a view scrolled out of its scroll view pairs with nothing. Each stack matches its own content, excluding overlays and nested stacks. A page's `TransitionShader` takes precedence. `Animation: core.ScreenFade` fades the page without moving matched views. On a push, both fade in over the page underneath, which stays until they end, and the views flying from it hide. `core.ScreenNone` moves nothing, and reduced motion turns every page transition off.
 
@@ -33,10 +33,12 @@ Set `Animation: core.ScreenShared` on the page you push to fade it in and move m
 
 - A page's own `Header` replaces the title, such as with a custom bar.
 - `Search` (`*core.HeaderSearch`, on `base.NavPage` or `ui.NavHeader`) hosts a native search field in the header: `UISearchController` under the navigation bar on iOS (collapsing while scrolling when `HideWhenScrolling` is set), `NSSearchToolbarItem` in the window's toolbar on macOS, an expandable `SearchView` in Android's top app bar, and an inline `core.RoleSearchField` search bar in `ui.NavHeader` elsewhere. Set `TextFunc`/`OnChange`, `PlaceholderFunc`, `OnSubmit`, `OnCancel`, and optional `Scopes`/`SelectedScopeFunc`/`OnScopeChange`. Headless `nsgotest` tests find the field via `role:searchbox` (`core.RoleSearchField`), type into it, submit, cancel, and switch scopes.
+- `HeaderLeft` and `HeaderRight` hold your own views in the bar. One that shows nothing, such as a `core.Show` whose `When` is false, takes no button on iOS until it has content.
 - `HeaderLargeTitle` shows a large title that collapses as the page scrolls.
+- `HeaderBackgroundOnScroll` keeps a transparent native header clear at the top of the page and fades in its background once the content scrolls underneath (iOS and Android).
 - `HeaderTitleStyle` sets the title's font.
 - Use `TitleFunc` for a title that changes. The next page's system back button uses that title unless you give this page a `HeaderBackTitle` or `HeaderBackTitleFunc`.
-- `cx.OnBackPress` runs before going back, for unsaved changes. Use `cx.OnBackPressWith` with `core.BackOptions.OnProgress` on Android 14+ to drive custom dismiss gestures (such as a vertical bottom sheet or edge-aware drawer) from `core.BackProgress` (`Edge`, clamped `Progress` in `[0, 1]`, and `BackGestureStart`/`Move`/`Cancel`/`Finish` phase); cancellation restores state without dispatching back, completion delivers finish followed by one back action, and modals taking back suppress updates to handlers behind them. `NoPopOnSwipe` turns off iOS's swipe back.
+- `cx.OnBackPress` runs before going back, for unsaved changes. Use `cx.OnBackPressWith` with `core.BackOptions.OnProgress` on Android 14+ to drive custom dismiss gestures (such as a vertical bottom sheet or edge-aware drawer) from `core.BackProgress` (`Edge`, clamped `Progress` in `[0, 1]`, and `BackGestureStart`/`Move`/`Cancel`/`Finish` phase); cancellation restores state without dispatching back, completion delivers finish followed by one back action, and handlers inside the topmost modal run before closing it while modals suppress handlers behind them. `NoPopOnSwipe` turns off iOS's swipe back.
 
 ## Full screen
 
@@ -110,7 +112,7 @@ return base.SplitView{
   - Set `ShellTab.TestID` to name the tab or action button in the drawn bar (and the item's identifier on system bars) so tests can press and check selection by ID; use `ShellTab.SectionTestID` for the section's container view.
   - Set `ShellTab.OnPress` (with optional `Variant: ui.ShellTabAccent` and `Label`/`LabelFunc` for icon-only actions) to place an action button such as a compose `+` in the bar: pressing it runs the callback without changing `Selected`, and maps to an accessibility button rather than a tab. A `TabShell` with an action item falls back to the drawn bar on every platform.
   - Set `Form: ui.TabShellSidebar` for a sidebar, or `Widths` to choose the form and edge by window width, such as a bottom bar on phones, a rail (`Edge: mobile.TabBarLeading`) on tablets and a sidebar on wide windows ([Tab bars](ui/tabs.md#tab-bars)). Sections keep their state as the form changes.
-- `mobile.TabBar` is the system tab bar on iOS and Android, with Liquid Glass or Material looks. `Badge` shows a count or a dot, and `TabBarItem.TestID` sets each item's identifier.
+- `mobile.TabBar` is the system tab bar on iOS and Android, with Liquid Glass or Material looks. `Badge` shows a count or a dot, `TabBarItem.IconColor` gives one tab's icon its own color, selected or not, and `TabBarItem.TestID` sets each item's identifier.
 
 ```go
 mobile.TabBar{

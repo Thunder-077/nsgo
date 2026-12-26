@@ -37,6 +37,7 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import org.json.JSONArray;
@@ -76,6 +77,9 @@ final class TestAgent {
         }
     }
 
+    /** The steps that reach the views under a point. */
+    private static final List<String> POINTER_STEPS = Arrays.asList("press", "drag", "swipe", "hold-scroll", "scroll", "wheel", "pinch");
+
     private final NsgoView view;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final HeldKeyAgent heldKeys = new HeldKeyAgent();
@@ -110,11 +114,45 @@ final class TestAgent {
         String op = Protocol.readString(in);
         ui.post(() -> {
             try {
-                run(id, new JSONObject(op));
+                JSONObject step = new JSONObject(op);
+                if (POINTER_STEPS.contains(step.getString("op"))) whenLaidOut(id, () -> runOrFail(id, step));
+                else runOrFail(id, step);
             } catch (Exception e) {
                 view.testReply(id, e.toString(), "");
             }
         });
+    }
+
+    private void runOrFail(int id, JSONObject step) {
+        try {
+            run(id, step);
+        } catch (Exception e) {
+            view.testReply(id, e.toString(), "");
+        }
+    }
+
+    /**
+     * Runs step once the window has laid out the views mounted before it: a batch adds views with no size, which they get in the window's next traversal, and until then a finger or a pointer falls through them. A user only reaches what a traversal has put on screen. Fails the step id when no traversal comes.
+     */
+    private void whenLaidOut(int id, Runnable step) {
+        View root = activity().getWindow().getDecorView();
+        if (root.isLaidOut() && !root.isLayoutRequested()) {
+            step.run();
+            return;
+        }
+        ViewTreeObserver.OnGlobalLayoutListener[] listener = new ViewTreeObserver.OnGlobalLayoutListener[1];
+        Runnable timeout = () -> {
+            root.getViewTreeObserver().removeOnGlobalLayoutListener(listener[0]);
+            view.testReply(id, "the window laid out no views within 5 seconds (attached=" + root.isAttachedToWindow() + ")", "");
+        };
+        // One traversal is enough: an animation that lays out every frame would keep a wait for no pending layout going.
+        listener[0] = () -> {
+            root.getViewTreeObserver().removeOnGlobalLayoutListener(listener[0]);
+            ui.removeCallbacks(timeout);
+            ui.post(step);
+        };
+        root.getViewTreeObserver().addOnGlobalLayoutListener(listener[0]);
+        ui.postDelayed(timeout, 5000);
     }
 
     private Activity activity() {
@@ -201,12 +239,7 @@ final class TestAgent {
         if (match) {
             int[] at = new int[2];
             target.getLocationInWindow(at);
-            float d = view.density(), alpha = target.getAlpha();
-            android.view.ViewParent parent = target.getParent();
-            while (parent instanceof View) {
-                alpha *= ((View) parent).getAlpha();
-                parent = parent.getParent();
-            }
+            float d = view.density(), alpha = shownAlpha(target);
             android.graphics.Rect visible = new android.graphics.Rect();
             target.getGlobalVisibleRect(visible);
             JSONObject m = new JSONObject().put("direction", target.getLayoutDirection())
@@ -234,6 +267,28 @@ final class TestAgent {
             ViewGroup group = (ViewGroup) target;
             for (int i = 0; i < group.getChildCount(); i++) viewMetrics(group.getChildAt(i), query, origin, out);
         }
+    }
+
+    /** How opaque v shows, its parents' alpha included. */
+    private static float shownAlpha(View v) {
+        float alpha = v.getAlpha();
+        for (android.view.ViewParent p = v.getParent(); p instanceof View; p = p.getParent()) alpha *= ((View) p).getAlpha();
+        return alpha;
+    }
+
+    /** The surface point, by ID, of the top left of each of the views ids that shows, for the views the bars place. */
+    private JSONObject placedViews(JSONArray ids) throws JSONException {
+        JSONObject places = new JSONObject();
+        int[] origin = new int[2], at = new int[2];
+        view.getLocationInWindow(origin);
+        float d = view.density();
+        for (int i = 0; i < ids.length(); i++) {
+            View v = view.testView(ids.getInt(i));
+            if (v == null || !v.isShown() || shownAlpha(v) <= 0 || !v.getGlobalVisibleRect(new android.graphics.Rect())) continue;
+            v.getLocationInWindow(at);
+            places.put(Integer.toString(ids.getInt(i)), new JSONObject().put("x", (at[0] - origin[0]) / d).put("y", (at[1] - origin[1]) / d));
+        }
+        return places;
     }
 
     /** Counts the virtual views assistive technology reaches inside v, such as a canvas's nodes. */
@@ -351,12 +406,7 @@ final class TestAgent {
                 return;
             }
             case "pinch": {
-                // nsgotest's Pinch gives scales; a span from and to, in points, otherwise.
-                JSONArray path = op.optJSONArray("scales");
-                if (path == null) {
-                    pinch(id, op);
-                    return;
-                }
+                JSONArray path = op.getJSONArray("scales");
                 float[] scales = new float[path.length()];
                 for (int i = 0; i < scales.length; i++) scales[i] = (float) path.getDouble(i);
                 pinchScales(id, window(op.getDouble("x"), op.getDouble("y")), scales);
@@ -544,6 +594,9 @@ final class TestAgent {
                 view.testReply(id, "", metrics.toString());
                 return;
             }
+            case "placed-views":
+                view.testReply(id, "", placedViews(op.getJSONArray("ids")).toString());
+                return;
             case "tab-badge":
                 view.testReply(id, "", tabBadge(op.getInt("index")));
                 return;
@@ -761,7 +814,9 @@ final class TestAgent {
         }, at);
     }
 
-    /** Dispatches real ACTION_SCROLL generic motion event(s) from a mouse or touchpad. */
+    /**
+     * Dispatches ACTION_SCROLL generic motion event(s) with a mouse's or a touchpad's source. Android sends a mouse's to the view under the pointer, but a touchpad's to the focused view, as SOURCE_TOUCHPAD is a position, not a place on the screen. Android 14's own touchpad driver sends neither for two fingers: they come as a mouse's touch, classified as a two-finger swipe.
+     */
     private void wheel(int id, JSONObject op) throws Exception {
         float[] p = window(op.getDouble("x"), op.getDouble("y"));
         boolean touchpad = op.optBoolean("touchpad");
@@ -802,61 +857,9 @@ final class TestAgent {
         coords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, vscroll);
         MotionEvent e = MotionEvent.obtain(time, time, MotionEvent.ACTION_SCROLL, 1, props, coords,
                 meta, 0, 1f, 1f, 0, 0, source, 0);
-        activity().dispatchGenericMotionEvent(e);
-        e.recycle();
-    }
-
-    /** Dispatches a real two-finger pinch gesture centered at (x, y) from span0 to span1 points. */
-    private void pinch(int id, JSONObject op) throws Exception {
-        float[] center = window(op.getDouble("x"), op.getDouble("y"));
-        float d = view.density();
-        float half0 = (float) op.optDouble("from", 40) * d / 2f;
-        float half1 = (float) op.optDouble("to", 120) * d / 2f;
-        int steps = Math.max(op.optInt("steps", 6), 2);
-        long down = SystemClock.uptimeMillis();
-        touchTwo(down, down, MotionEvent.ACTION_DOWN, 1, center[0] - half0, center[1], center[0] + half0, center[1]);
-        touchTwo(down, down + 16, MotionEvent.ACTION_POINTER_DOWN | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
-                2, center[0] - half0, center[1], center[0] + half0, center[1]);
-        long at = 32;
-        for (int i = 1; i <= steps; i++) {
-            float half = half0 + (half1 - half0) * i / steps;
-            long time = down + at;
-            ui.postDelayed(() -> touchTwo(down, time, MotionEvent.ACTION_MOVE, 2,
-                    center[0] - half, center[1], center[0] + half, center[1]), at);
-            at += 16;
-        }
-        long up = down + at;
-        ui.postDelayed(() -> {
-            touchTwo(down, up, MotionEvent.ACTION_POINTER_UP | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
-                    2, center[0] - half1, center[1], center[0] + half1, center[1]);
-            touchTwo(down, up + 16, MotionEvent.ACTION_UP, 1,
-                    center[0] - half1, center[1], center[0] + half1, center[1]);
-            view.testReply(id, "", "");
-        }, at);
-    }
-
-    private void touchTwo(long down, long time, int action, int count, float x0, float y0, float x1, float y1) {
-        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[count];
-        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[count];
-        for (int i = 0; i < count; i++) {
-            props[i] = new MotionEvent.PointerProperties();
-            props[i].id = i;
-            props[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
-            coords[i] = new MotionEvent.PointerCoords();
-            coords[i].pressure = 1f;
-            coords[i].size = 1f;
-        }
-        coords[0].x = x0;
-        coords[0].y = y0;
-        if (count > 1) {
-            coords[1].x = x1;
-            coords[1].y = y1;
-        }
-        MotionEvent e = MotionEvent.obtain(down, time, action, count, props, coords,
-                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
         view.inputGate.enterScripted();
         try {
-            activity().dispatchTouchEvent(e);
+            activity().dispatchGenericMotionEvent(e);
         } finally {
             view.inputGate.leaveScripted();
             e.recycle();
@@ -874,7 +877,7 @@ final class TestAgent {
         return meta;
     }
 
-    /** Two fingers, with their distance relative to where they started, for nsgotest's Pinch. */
+    /** Two fingers, with their distance relative to where they started. */
     private void pinchScales(int id, float[] center, float[] scales) {
         if (scales.length == 0) {
             view.testReply(id, "", "");
@@ -1113,7 +1116,7 @@ final class TestAgent {
                 return;
             }
             if ((meta & KeyEvent.META_CTRL_ON) != 0 && a.dispatchKeyShortcutEvent(down)) return;
-            a.dispatchKeyEvent(down);
+            if (!a.dispatchKeyEvent(down)) view.searchFocus(down);
             a.dispatchKeyEvent(up);
         } finally {
             view.inputGate.leaveScripted();

@@ -94,9 +94,9 @@ desktop.RegisterHotKey(cx, "alt+space", lookup.Toggle)
 
 - `Transparent` panels show only what you draw, so a card's rounded corners and shadow are all that shows. `FitContent` sizes the panel to its content.
 - `Key` deduplicates open panels by key (returning the existing open panel instead of opening another).
-- `HideOnBlur` hides it when it loses focus; `CloseOnBlur` closes it instead; `NoActivate` leaves the keyboard where it was.
+- `HideOnBlur` hides it when it loses focus; `CloseOnBlur` closes it instead; `NoActivate` leaves the keyboard where it was, except on Wayland, where the compositor focuses a panel as it shows unless it is docked.
 - `Frame` (with `Move: true`) places a panel at exact screen coordinates when `Show`, `Focus` or `Toggle` runs, without clamping into a display's visible frame — so an overlay can cover a whole display, menu bar and Dock included. Calling `desktop.SetWindowFrame` with `Move: true` before `Show` keeps that exact frame as well. `NoAnimation` turns off the platform's show and hide transition (`NSWindowAnimationBehaviorNone` on macOS, DWM transitions disabled on Windows).
-- To let a user drag a panel by a view inside it, handle `View.OnPan` and move the panel from `PanEvent.ScreenPosition` with `desktop.SetWindowFrame`, recording the starting `desktop.Frame` and `ScreenPosition` on `GestureBegan` so moving the window does not feed back into the drag's coordinates.
+- `Floating` opens a free-positioned, always-on-top panel movable with `Window.SetFrame` / `desktop.SetWindowFrame` and views marked `Desktop.WindowDrag` across macOS, Windows and Linux, keeping any user-dragged position across `Hide` and `Show`. On Wayland it uses `gtk4-layer-shell` (`zwlr_layer_shell_v1`) with top-left anchors and dynamic margins, staying hidden and reporting `Window.OnPlacementError` when unavailable (`Dock.Edge` takes precedence over `Floating`). For custom pointer-driven drags on a non-floating panel, handle `View.OnPan` and move the panel from `PanEvent.ScreenPosition` with `desktop.SetWindowFrame`, recording the starting `desktop.Frame` and `ScreenPosition` on `GestureBegan` so moving the window does not feed back into the drag's coordinates.
 - On macOS, a backdrop material frosts the desktop behind a transparent panel:
 
 ```go
@@ -135,7 +135,7 @@ A window, panel or tray belongs to the scope you pass, so passing the app's scop
 
 `desktop.NewTray` adds a menu bar or notification area icon with a `Menu`, an `OnClick` or a `Panel`. `TrayOptions.View` draws a live icon whose `cx.Dark()` and `dark:` classes follow the bar it sits in (menu bar, taskbar or top bar); `Title` shows text beside it on macOS.
 
-macOS hides icons it has no room for. `tray.Visible()` says whether the user can see it, so an app can show its own control instead:
+macOS 26 and earlier hide icons they have no room for; macOS 27 collapses them behind the menu bar's arrow, where they still count as visible. `tray.Visible()` says whether the user can reach the icon, so an app can show its own control instead:
 
 ```go
 tray := desktop.NewTray(app, desktop.TrayOptions{Title: "0:42"})
@@ -183,15 +183,18 @@ None of these work on most Wayland compositors, phones or the web.
 
 Package `screencapture` streams BGRA frames from displays or windows across macOS 14+, Windows, Linux and the web, and records H.264 or HEVC `.mov`/`.mp4` files (`screencapture.Record`) on macOS 14+. Other targets (iOS, tvOS, watchOS, Android, terminal, mini programs, mini games and HarmonyOS) report `screencapture.Supported(cx) == false` and answer `screencapture.ErrUnsupported`.
 
-Use `screencapture.PickFrames` for portable capture across macOS 14+ (`SCContentSharingPicker`), Windows (`GraphicsCapturePicker`), Linux (`org.freedesktop.portal.ScreenCast` + PipeWire/GStreamer, using `cx.Env().PortalParent()` automatically) and the web (`navigator.mediaDevices.getDisplayMedia`):
+Use `screencapture.PickFrames` for portable video capture—or `screencapture.PickStream` with `PickOptions.Audio: true` (checked via `screencapture.AudioSupported(cx)`) to stream interleaved float32 PCM `screencapture.AudioFrame` chunks alongside BGRA frames—across macOS 14+ (`SCContentSharingPicker`), Windows (`GraphicsCapturePicker` + WASAPI loopback), Linux (`org.freedesktop.portal.ScreenCast` + PipeWire/GStreamer, using `cx.Env().PortalParent()` automatically, with portal v4+ `Persist`, `RestoreToken`, `OnRestoreToken`, and aspect-preserving `MaxWidth`/`MaxHeight` bounds) and the web (`navigator.mediaDevices.getDisplayMedia`):
 
 ```go
-stop := screencapture.PickFrames(cx, screencapture.PickOptions{
+stop := screencapture.PickStream(cx, screencapture.PickOptions{
 	Sources: screencapture.SourceAny,
 	FPS:     30,
 	Cursor:  true,
+	Audio:   true,
 }, func(f screencapture.Frame) {
 	// Runs on a capture goroutine; hop with cx.Post before touching signals.
+}, func(a screencapture.AudioFrame) {
+	// Interleaved float32 PCM audio chunks when the source provides audio.
 }, func(err error) {
 	if errors.Is(err, screencapture.ErrCancelled) {
 		// User dismissed the system picker.
@@ -215,4 +218,4 @@ stop := screencapture.Record(cx, "demo.mp4", screencapture.Options{
 })
 ```
 
-In headless tests, configure `app.SetScreenDisplays`, `app.SetScreenWindows`, `app.SetScreenCaptureDenied`, `app.SetScreenCapturePickError`, `app.EmitScreenFrame` and `app.InterruptScreenCapture`, and inspect `app.ScreenCaptureOptions()`, `app.ScreenCapturePickOptions()` and `app.ScreenRecordings()`.
+In headless tests, configure `app.SetScreenDisplays`, `app.SetScreenWindows`, `app.SetScreenCaptureAudioSupported`, `app.SetScreenCaptureDenied`, `app.SetScreenCapturePickError`, `app.EmitScreenFrame`, `app.EmitScreenAudio` and `app.InterruptScreenCapture`, and inspect `app.ScreenCaptureOptions()`, `app.ScreenCapturePickOptions()` and `app.ScreenRecordings()`.

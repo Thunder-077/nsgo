@@ -7,6 +7,18 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
+// TestWatchRangeWithoutAValueSpeaksNone checks that a range with no current value, such as an indeterminate progress bar, reads no percentage.
+func TestWatchRangeWithoutAValueSpeaksNone(t *testing.T) {
+	p := driver.ViewProps{Role: driver.RoleProgressBar, Value: driver.AccessibilityValue{Max: 1, NoNow: true}}
+	if got := watchSpokenValue(&p); got != "" {
+		t.Errorf("indeterminate: value = %q, want none", got)
+	}
+	p.Value.NoNow = false
+	if got := watchSpokenValue(&p); got != "0%" {
+		t.Errorf("at 0: value = %q, want 0%%", got)
+	}
+}
+
 func TestWatchAccessVisibleLabelAndControl(t *testing.T) {
 	// A visible label (Text.LabelFor) has EventPress solely to forward
 	// activation, so LabelPress must prevent inferring a button trait while
@@ -182,5 +194,17 @@ func TestWatchAccessWireFormat(t *testing.T) {
 	got := watchAccess{flags: flags, traits: traits, label: label, hint: hint, value: value}
 	if got != want {
 		t.Fatalf("decoded = %+v, want %+v", got, want)
+	}
+}
+
+// A list and a tab panel are containers whose contents VoiceOver reads one by one, and a list item, which SwiftUI has no trait for, is a plain view rather than one element hiding them.
+func TestWatchAccessListsAndTabPanels(t *testing.T) {
+	for _, role := range []driver.Role{driver.RoleList, driver.RoleTabPanel, driver.RoleListItem} {
+		if a := watchAccessOf(driver.KindView, &driver.ViewProps{Role: role}, 0, "", false); a.flags&accessElement != 0 {
+			t.Errorf("role %d is one element: %+v", role, a)
+		}
+	}
+	if a := watchAccessOf(driver.KindView, &driver.ViewProps{Role: driver.RoleListItem}, 1<<driver.EventPress, "", false); a.flags&accessElement == 0 || a.traits&traitButton == 0 {
+		t.Errorf("a pressable list item is not a button: %+v", a)
 	}
 }

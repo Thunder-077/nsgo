@@ -23,6 +23,8 @@ type Switch struct {
 	LabelFunc  func() string
 	Size       Size
 	TestID     string
+	// OnFocusIn and OnFocusOut are base.Switch's.
+	OnFocusIn, OnFocusOut func()
 }
 
 // Render implements core.Node.
@@ -42,14 +44,17 @@ func (s Switch) Render(cx *core.Scope) core.Node {
 func (s Switch) own(cx *core.Scope) core.Node {
 	look := NewSwitchLook(cx, s.Checked, s.Size)
 	// More to press on every side, without taking more room.
-	return base.Switch{Ref: s.Ref, LabelledBy: s.LabelledBy, Invalid: s.Invalid, Disabled: s.Disabled, Checked: s.Checked, OnChange: s.OnChange, Label: s.Label, LabelFunc: s.LabelFunc, TestID: s.TestID,
-		Style:          core.Style{Margin: core.All(-8), Padding: core.All(8)},
+	return base.Switch{OnFocusIn: s.OnFocusIn, OnFocusOut: s.OnFocusOut, Ref: s.Ref, LabelledBy: s.LabelledBy, Invalid: s.Invalid, Disabled: s.Disabled, Checked: s.Checked, OnChange: s.OnChange, Label: s.Label, LabelFunc: s.LabelFunc, TestID: s.TestID,
+		Style: core.Style{Margin: core.All(-8), Padding: core.All(8)},
+		// The track has no border, which would move its knob.
+		TrackStyle:     core.Style{AriaInvalid: &core.Style{OutlineWidth: 1, OutlineColor: core.ColorDanger}},
 		TrackStyleFunc: look.Track, ThumbStyleFunc: look.Thumb}
 }
 
 // SwitchLook is ui's switch as the styles of base.Switch's parts: a
 // track that turns to the accent and a capsule knob that slides across,
-// both on the platform.
+// both on the platform. The track fades, its knob with it, while the
+// switch is disabled.
 type SwitchLook struct {
 	Track, Thumb func() core.Style
 }
@@ -91,7 +96,7 @@ func NewSwitchLook(cx *core.Scope, on func() bool, size Size) SwitchLook {
 		}
 	})
 	track := func() core.Style {
-		return core.Style{Width: core.Pt(width), Height: core.Pt(height), CornerRadius: height / 2, Padding: core.All(pad), Background: colors.Track(),
+		return core.Style{Width: core.Pt(width), Height: core.Pt(height), CornerRadius: height / 2, Padding: core.All(pad), Background: colors.Track(), Disabled: Dimmed(),
 			Animated: &core.AnimatedStyle{Background: core.Interpolate(t, core.Interpolation{Input: []float64{0, 1}, Colors: []core.Color{colors.Track(), colors.AccentFill()}})}}
 	}
 	return SwitchLook{Track: track, Thumb: func() core.Style {

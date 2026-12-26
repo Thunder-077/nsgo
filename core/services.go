@@ -187,6 +187,8 @@ func (cx *Scope) ClearTextSelection() {
 
 // ClipboardOptions say how SetClipboard puts its text on the clipboard.
 type ClipboardOptions struct {
+	// HTML is the same content with its formatting, which goes on the clipboard beside the text, for the apps pasted into to take the one they can: a rich text editor the HTML and a plain field the text. HarmonyOS, mini programs and the terminal put the text alone.
+	HTML string
 	// Sensitive marks the text a secret, such as a password or a token: clipboard history, clipboard managers, other devices and the system's previews of it leave it out where the platform has a way to say so. iOS keeps it on the device (UIPasteboard's local-only option); macOS marks it concealed and transient (nspasteboard.org's types) and keeps it off other devices (Universal Clipboard); Android marks it sensitive (ClipDescription.EXTRA_IS_SENSITIVE, which Android 13 and later honor); Windows keeps it out of the clipboard's history, its cloud sync and clipboard monitors; Linux sets x-kde-passwordManagerHint, which KDE's Klipper and other managers honor. The web, HarmonyOS and mini programs put it on the clipboard unmarked.
 	Sensitive bool
 	// Expire, when positive, empties the clipboard that long after the write if it still holds the text, so whatever was copied since stays, and the app's next clipboard write, of the same text too, cancels it. The engine does it while the app runs, whichever of its windows copied; on Android, which lets an app check the clipboard only while one of its windows has the input focus, an expiry that falls while the app is in the background empties it once the app returns to the foreground. No platform but iOS expires an item itself; on iOS the item also carries the expiration (UIPasteboard's expiration date), which holds if the app is suspended or ends.
@@ -238,6 +240,9 @@ func (cx *Scope) SetClipboard(text string, opts ...ClipboardOptions) {
 		expire = 0
 	}
 	item := driver.MountItem{Kind: driver.ItemSetClipboard, Value: text, On: o.Sensitive, Time: expire}
+	if o.HTML != "" {
+		item.Payload = o.HTML
+	}
 	// A platform that does not answer the write hears it as a command, and Done hears it requested at once, so no write is left waiting.
 	answered := o.Done != nil && cx.Env().clipboardWriteResult.Get()
 	if answered {
@@ -962,23 +967,33 @@ type PickFilesOptions struct {
 	Start  string
 }
 
-// request is o as the platform carries it out.
-func (o PickFilesOptions) request() driver.FilesRequest {
-	r := driver.FilesRequest{Limit: pickLimit(o.Multiple, o.Limit), Title: o.Title, Button: o.Button, TypesName: o.TypesName, Start: o.Start}
-	for _, t := range o.Types {
+func normalizeFileTypes(types []string) []string {
+	var out []string
+	for _, t := range types {
 		t = strings.ToLower(strings.TrimSpace(t))
 		switch {
 		case t == "*" || t == "*/*" || t == ".*":
-			r.Types = nil
-			return r
+			return nil
 		case t == "":
 			continue
 		case !strings.HasPrefix(t, ".") && !strings.Contains(t, "/"):
 			t = "." + t
 		}
-		r.Types = append(r.Types, t)
+		out = append(out, t)
 	}
-	return r
+	return out
+}
+
+// request is o as the platform carries it out.
+func (o PickFilesOptions) request() driver.FilesRequest {
+	return driver.FilesRequest{
+		Limit:     pickLimit(o.Multiple, o.Limit),
+		Title:     o.Title,
+		Button:    o.Button,
+		TypesName: o.TypesName,
+		Start:     o.Start,
+		Types:     normalizeFileTypes(o.Types),
+	}
 }
 
 // PickFiles shows the system's file picker and calls done with the files
@@ -1004,6 +1019,73 @@ func (cx *Scope) PickFiles(o PickFilesOptions, done func(files []File, err error
 		}
 		files, _ := ev.Data.([]driver.File)
 		done(driver.FinishFiles(r, files), nil)
+	})
+}
+
+// MediaKind selects which media types PickMedia offers.
+type MediaKind = driver.MediaKind
+
+const (
+	// MediaAll offers both images and videos.
+	MediaAll MediaKind = driver.MediaAll
+	// MediaImages offers only images.
+	MediaImages MediaKind = driver.MediaImages
+	// MediaVideos offers only videos.
+	MediaVideos MediaKind = driver.MediaVideos
+)
+
+// PickMediaOptions say which media items PickMedia offers.
+type PickMediaOptions struct {
+	// Multiple lets the user pick several items, at most Limit (0: up to
+	// MaxPicked).
+	Multiple bool
+	Limit    int
+	// Kind selects whether images, videos, or both (the zero value, MediaAll)
+	// are offered.
+	Kind MediaKind
+	// Title, Button and Start are dialog hints used on desktop targets as in
+	// PickFilesOptions; mobile photo-library pickers ignore them.
+	Title  string
+	Button string
+	Start  string
+}
+
+func (o PickMediaOptions) request() driver.MediaRequest {
+	return driver.MediaRequest{
+		Limit:  pickLimit(o.Multiple, o.Limit),
+		Kind:   o.Kind,
+		Title:  o.Title,
+		Button: o.Button,
+		Start:  o.Start,
+	}
+}
+
+// PickMedia shows the system's photo-library media picker (images, videos,
+// or both) and calls done with the picked items as disk-backed Files (or
+// streaming Files on the web), or none when cancelled; err says what failed.
+// Unlike PickImages, which buffers and re-encodes images in memory, PickMedia
+// stages media on disk so large videos can be streamed via File.Open or
+// played directly by core.Video. On iOS (PHPickerViewController) and Android,
+// each File is a copy in the app's storage (File.Temporary) that is the app's
+// to delete; on desktops it opens the file dialog filtered to the requested
+// media types. The pickers need no photo-library permission.
+func (cx *Scope) PickMedia(o PickMediaOptions, done func(files []File, err error)) {
+	t := cx.tree()
+	if t == nil || cx.denied(servicePicker, "") {
+		return
+	}
+	r := o.request()
+	enableService(t, driver.FilePickerEnabler.EnableFilePickers)
+	t.request(cx, driver.NewPickMediaItem(0, &r), func(ev driver.Event) {
+		if done == nil {
+			return
+		}
+		if ev.Text != "" {
+			done(nil, filesError(ev.Text))
+			return
+		}
+		files, _ := ev.Data.([]driver.File)
+		done(driver.FinishFiles(r.FilesRequest(), files), nil)
 	})
 }
 
@@ -1139,6 +1221,14 @@ type SaveOptions struct {
 	Name string
 	// MIME is its media type; Name's extension says when empty.
 	MIME string
+	// Types and TypesName set the save dialog's file-type filter on Windows
+	// and Linux (defaulting to Name's extension when Types is empty). macOS
+	// adds concrete UTTypes from Types to NSSavePanel's allowed content types
+	// alongside Name's extension (with other file types allowed) and shows no
+	// filter menu, so TypesName is ignored there; iOS, Android and the web
+	// ignore both.
+	Types     []string
+	TypesName string
 	// Start is the absolute path of an existing folder to open in the save
 	// dialog on macOS, Windows, Linux and iOS. An empty or unusable path
 	// leaves the choice to the system.
@@ -1236,6 +1326,10 @@ func (cx *Scope) saveFile(o SaveOptions, done func(saved bool, path string, err 
 		}
 	}
 	r := driver.SaveRequest{Photo: photo, ChooseOnly: chooseOnly, Name: o.Name, MIME: o.MIME, Path: o.Path, Data: o.Data, Preflight: o.Preflight || o.Accept != nil}
+	if !photo {
+		r.Types = normalizeFileTypes(o.Types)
+		r.TypesName = o.TypesName
+	}
 	if filepath.IsAbs(o.Start) {
 		r.Start = o.Start
 	}
@@ -1685,7 +1779,7 @@ func (cx *Scope) androidAsk(kind driver.ItemKind, done func(bool)) {
 	t.request(cx, driver.MountItem{Kind: kind}, func(ev driver.Event) { answer(ev.Finished) })
 }
 
-// SetFontScale sets the app's text size multiplier across windows. A positive, finite scale replaces the system or host scale. Zero restores it. Sizes outside text and text that opts out of scaling stay unchanged.
+// SetFontScale sets the app's text size multiplier across windows. A positive, finite scale replaces the system or host scale. Zero restores it. To scale what the user chose rather than replace it, multiply Env.SystemFontScale. Sizes outside text and text that opts out of scaling stay unchanged.
 func (cx *Scope) SetFontScale(scale float32) {
 	if !(scale >= 0 && scale <= math.MaxFloat32) {
 		return

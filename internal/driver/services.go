@@ -58,6 +58,9 @@ type UpdateDownloadProgress struct{ Loaded, Total int64 }
 // client. The download runs independently of the app's surfaces.
 var UpdateDownload func(context.Context, Update, string, func(UpdateDownloadProgress)) (string, error)
 
+// ErrUpdateGone is what UpdateDownload fails with once every source of the package answered 404 or 410, as when a later release replaced it.
+var ErrUpdateGone = errors.New("updater: the update's package is gone from every source")
+
 // UpdateGet is one GET of an update manifest or package through the app's own HTTP client (updater/updatehttp): it sends header, follows no redirect, writes the body of a 200 or 206 answer to body while reporting progress, and returns the status and headers, a redirect's Location among them.
 type UpdateGet func(ctx context.Context, url string, header map[string][]string, body io.Writer, progress func(loaded, total int64)) (status int, respHeader map[string][]string, err error)
 
@@ -333,6 +336,8 @@ type SurfaceConfig struct {
 	HideOnBlur bool
 	// NoActivate keeps a panel from ever taking the keyboard or activating the app, shown, focused or clicked.
 	NoActivate bool
+	// Floating requests a freely positioned, draggable panel above normal windows.
+	Floating bool
 	// NoAnimation turns off the platform's show and hide transition for a panel (NSWindowAnimationBehaviorNone on macOS, DWMWA_TRANSITIONS_FORCEDISABLED on Windows).
 	NoAnimation bool
 	// Dock attaches a panel to a display's usable edge instead of an anchor rectangle.
@@ -620,13 +625,17 @@ const pointerEvents = 1<<EventPress | 1<<EventPressDown | 1<<EventPressUp | 1<<E
 	1<<EventMouseLeave | 1<<EventMouseMove | 1<<EventContextMenu | 1<<EventPan | 1<<EventPinch | 1<<EventRotation |
 	1<<EventWheel | 1<<EventTouch | 1<<EventFileDragEnter | 1<<EventFileDragLeave | 1<<EventFileDrop | 1<<EventDragFilesEnd
 
-// Painted reports whether a view takes the pointer in a window that takes it only where it draws something (WindowPointerPainted): a view that hears the pointer or drags the window, of a kind that draws its whole frame, such as a text, an image or an input, or a container whose style fills or edges it. Shadows and outlines, drawn around the frame, do not count. macOS and Windows ask it of the innermost view the pointer reaches, by its pointer events, and of the views that view is in; Linux, which gives its surface an input region rather than following the pointer, of every view, by its bounds within what clips it.
+// TakesPress reports whether presses on a view of kind, with events and props, are the app's rather than the window's in a view that drags it (WindowDrag).
+func TakesPress(kind ViewKind, events EventMask, props *ViewProps) bool {
+	const takes = 1<<EventPress | 1<<EventPressDown | 1<<EventPressUp | 1<<EventLongPress | 1<<EventContextMenu |
+		1<<EventPan | 1<<EventPinch | 1<<EventRotation
+	return kind == KindInput || kind == KindScroll || kind == KindWeb || props.TouchResponder || events&takes != 0 || DragsFiles(events, props)
+}
+
+// Painted reports whether a view takes the pointer in a window that takes it only where it draws something (WindowPointerPainted): a view that hears the pointer or drags the window, of a kind that draws its whole frame, such as a text, an image or an input, or a container whose style fills or edges it. Shadows and outlines, drawn around the frame, do not count. It leaves whether the view shows to the hit test, whose rule for hidden and transparent views decides which ones to ask it of. macOS and Windows ask it of the innermost view the pointer reaches, by its pointer events, and of the views that view is in; Linux, which gives its surface an input region rather than following the pointer, of every view, by its bounds within what clips it.
 func Painted(kind ViewKind, style *ViewStyle, events EventMask, drag WindowDrag) bool {
 	if events&pointerEvents != 0 || drag == WindowDragOn {
 		return true
-	}
-	if style.Hidden || style.Opacity <= 0 {
-		return false
 	}
 	switch kind {
 	case KindView, KindModal, KindScroll:
@@ -930,6 +939,7 @@ type MenuEntry struct {
 	// on iOS and macOS 14.4+; ignored on submenus, separators and other targets.
 	Subtitle  string
 	Icon      MenuIcon
+	Symbol    string
 	Shortcut  string
 	Role      MenuRole
 	Disabled  bool
@@ -1045,7 +1055,11 @@ func (c *MemoryClipboard) Take(it *MountItem) (ev Event, answer, taken bool) {
 			break
 		}
 		c.Text, c.Image, c.Files = it.Value, nil, nil
-		c.Items = []ClipboardItem{{Representations: []ClipboardRepresentation{{Type: "public.utf8-plain-text", Data: []byte(it.Value)}}}}
+		reps := []ClipboardRepresentation{{Type: "public.utf8-plain-text", Data: []byte(it.Value)}}
+		if html := it.HTML(); html != "" {
+			reps = append(reps, ClipboardRepresentation{Type: "public.html", Data: []byte(html)})
+		}
+		c.Items = []ClipboardItem{{Representations: reps}}
 		c.Sensitive = it.On
 		c.ChangeCount++
 		c.Written = c.ChangeCount

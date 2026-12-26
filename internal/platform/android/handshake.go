@@ -51,6 +51,26 @@ const (
 	featKeyframeFrameRate uint64 = 1 << 16
 	// featWordBreak marks a runtime that answers textWordBreak with BreakIterator UTF-16 word boundaries.
 	featWordBreak uint64 = 1 << 17
+	// featImageDecode marks a runtime that reads extImageDecode and answers with msgImageDecodeReply; without it core.DecodeImage and core.ProbeImage return ErrImageDecodeUnsupported.
+	featImageDecode uint64 = 1 << 18
+	// featDecoders marks a runtime that reads extDecoders and answers with msgDecodersReply; without it core.CanPlayMedia answers MediaMaybe and core.MediaDecoders names nothing.
+	featDecoders uint64 = 1 << 19
+	// featClearTextSelection marks a runtime that reads ITEM_CLEAR_TEXT_SELECTION in mount batches (NsgoView.clearSelection).
+	featClearTextSelection uint64 = 1 << 20
+	// featWheelActivation marks a runtime that reads WheelActivation.Source and WheelActivation.MinHorizontalRatio at the end of ViewProps (NsgoView.props, WheelScroll.scroll).
+	featWheelActivation uint64 = 1 << 21
+	// featMaskImage marks a runtime that reads Effects.Mask after ClipPath in writeDecorWith (NsgoView.readDecor) and masks every decorated view in Box.begin/end.
+	featMaskImage uint64 = 1 << 22
+	// featModalBackPreview marks a runtime that reads the trailing modal/sheet node ID on ITEM_BACK_PREVIEW and animates modal/sheet predictive back previews (ModalBackPreview).
+	featModalBackPreview uint64 = 1 << 23
+	// featStyleShadow marks a runtime that reads the offset of the style's shadow and the view's elevation at the end of view styles (NsgoView.style) and draws that shadow itself, where an older one casts it by elevation.
+	featStyleShadow uint64 = 1 << 24
+	// featKeyframeFill marks a runtime that reads KeyframeAnimation.Fill after the keyframe steps and any frame rate (Keyframes.read).
+	featKeyframeFill uint64 = 1 << 25
+	// featSoundRegion marks a runtime that reads AudioPlay's offset and loop region after its loop flag (Audio.command); without it a sound plays and loops whole.
+	featSoundRegion uint64 = 1 << 26
+	// featGPUFrameDone marks a runtime that reads the done token after an extGPUFrame's flags and answers it in msgGPUFrameDone once the GPU has finished the frame, or once the runtime dropped it, so the frame's gpu.FrameFence waits for the GPU; without it Go completes the frame once it is on the pipe.
+	featGPUFrameDone uint64 = 1 << 27
 
 	supportedProtocolFeatures uint64 = featExtendedMessages |
 		featBulkTransfer |
@@ -69,7 +89,17 @@ const (
 		featCommitComposition |
 		featSelectionHighlight |
 		featKeyframeFrameRate |
-		featWordBreak
+		featWordBreak |
+		featImageDecode |
+		featDecoders |
+		featClearTextSelection |
+		featWheelActivation |
+		featMaskImage |
+		featModalBackPreview |
+		featStyleShadow |
+		featKeyframeFill |
+		featSoundRegion |
+		featGPUFrameDone
 )
 
 // errIncompatibleProtocol wraps protocol version negotiation failures so callers
@@ -196,8 +226,8 @@ func negotiateHandshake(localVersion, localMinVersion uint32, localFeatures uint
 	negotiated := min(localVersion, req.ProtocolVersion)
 	features := localFeatures & req.Features
 	if negotiated < 2 {
-		// Legacy v1 protocol does not negotiate v2 multi-surface, checkpoint, text batch, clipboard, app shortcuts, video frame, insert-text, edit-command, asset-pack, popup-menu, commit-composition, selection-highlight, keyframe-frame-rate or word-break extensions.
-		features &^= featMultiSurface | featGenerationFencing | featProcessChannel | featNativeCheckpoint | featTextBatch | featClipboard | featAppShortcuts | featVideoFrames | featInsertText | featEditCommand | featAssetPacks | featPopupMenu | featCommitComposition | featSelectionHighlight | featKeyframeFrameRate | featWordBreak
+		// Legacy v1 protocol does not negotiate v2 extensions.
+		features &^= featMultiSurface | featGenerationFencing | featProcessChannel | featNativeCheckpoint | featTextBatch | featClipboard | featAppShortcuts | featVideoFrames | featInsertText | featEditCommand | featAssetPacks | featPopupMenu | featCommitComposition | featSelectionHighlight | featKeyframeFrameRate | featWordBreak | featImageDecode | featDecoders | featClearTextSelection | featWheelActivation | featMaskImage | featModalBackPreview | featStyleShadow | featKeyframeFill | featSoundRegion | featGPUFrameDone
 	}
 	reply.Status = handshakeAccepted
 	reply.NegotiatedVersion = negotiated

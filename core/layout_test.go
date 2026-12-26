@@ -594,6 +594,48 @@ func TestColumnFitsHeightAtItsItemsUsedWidth(t *testing.T) {
 	}
 }
 
+// TestAspectRatioFollowsTheClampedSize checks that a container measures a child of a definite size, a minimum or maximum on it and a ratio as large as it lays the child out, in every kind of container (#5957).
+func TestAspectRatioFollowsTheClampedSize(t *testing.T) {
+	containers := []struct {
+		name  string
+		style Style
+	}{
+		{"column", Style{AlignItems: AlignStart}},
+		{"row", Style{Direction: Row, AlignItems: AlignStart}},
+		{"block", Style{Display: DisplayBlock}},
+		{"grid", Style{Display: DisplayGrid, AlignItems: AlignStart, JustifyItems: AlignStart}},
+	}
+	for _, c := range []struct {
+		name  string
+		outer FlexDirection
+		child Style
+		want  Size
+	}{
+		{"MaxWidth", Column, Style{Width: Pct(100), MaxWidth: Pt(420)}, Size{Width: 420, Height: 280}},
+		{"MinWidth", Column, Style{Width: Pt(100), MinWidth: Pt(300)}, Size{Width: 300, Height: 200}},
+		{"MaxHeight", Row, Style{Height: Pt(300), MaxHeight: Pt(90)}, Size{Width: 135, Height: 90}},
+		{"MinHeight", Row, Style{Height: Pt(60), MinHeight: Pt(120)}, Size{Width: 180, Height: 120}},
+	} {
+		for _, container := range containers {
+			t.Run(c.name+"/"+container.name, func(t *testing.T) {
+				c.child.AspectRatio = 1.5
+				h := newHost(t, Size{Width: 670, Height: 500}, func(*Scope) Node {
+					return View{Style: Style{Direction: c.outer, AlignItems: AlignStretch}, Children: []Node{
+						View{Style: container.style, Children: []Node{View{TestID: "child", Style: c.child}}},
+						View{TestID: "next", Style: Style{Width: Pt(10), Height: Pt(10)}},
+					}}
+				})
+				h.commit()
+				next := Bounds{Origin: Point{Y: c.want.Height}, Size: Size{Width: 10, Height: 10}}
+				if c.outer == Row {
+					next.Origin = Point{X: c.want.Width}
+				}
+				wantFrames(t, h, map[string]Bounds{"child": {Size: c.want}, "next": next})
+			})
+		}
+	}
+}
+
 // TestATextShrinksInARowWithFlexShrink is the Sizes section of layout.md (#308): a growing text in a row shrinks below its one-line width and wraps by default, an unset minimum being 0 already. With FlexShrink: NoShrink it keeps its one-line width and overflows; AutoMinimum stops it at its widest word, as CSS's automatic minimum does.
 func TestATextShrinksInARowWithFlexShrink(t *testing.T) {
 	for _, c := range []struct {
@@ -808,6 +850,91 @@ func TestNestedScrollAndListShrinkInsidePlainAndGrowingViews(t *testing.T) {
 		if got := h2.find("a").frame.Size.Height; got != 50 {
 			t.Fatalf("explicitly shrinking child height = %v, want 50", got)
 		}
+	})
+
+	t.Run("FlexContent shares the container's room as its children would", func(t *testing.T) {
+		var grow, tall, empty *Signal[bool]
+		h := newHost(t, Size{Width: 200, Height: 200}, func(cx *Scope) Node {
+			grow, tall, empty = NewSignal(cx, false), NewSignal(cx, false), NewSignal(cx, false)
+			return View{Style: Style{Height: Pt(200)}, Children: []Node{
+				View{TestID: "head", Style: Style{Height: Pt(20)}},
+				Scroll{TestID: "scroll", FlexContent: true, Children: []Node{
+					View{TestID: "row", StyleFunc: func() Style {
+						if tall.Get() {
+							return Style{Height: Pt(300)}
+						}
+						return Style{Height: Pt(40)}
+					}},
+					Show{When: func() bool { return !empty.Get() }, Then: func(*Scope) Node {
+						return View{TestID: "last", StyleFunc: func() Style {
+							if grow.Get() {
+								return Style{Height: Pt(10), FlexGrow: 1}
+							}
+							return Style{Height: Pt(10)}
+						}}
+					}},
+				}},
+				View{TestID: "foot", Style: Style{Height: Pt(30)}},
+			}}
+		})
+		check := func(step string, scroll, content, foot Points) {
+			t.Helper()
+			h.commit()
+			if got := h.find("scroll"); got.frame.Size.Height != scroll || got.scroll.content.Height != content {
+				t.Fatalf("%s: scroll is %v tall with %v of content, want %v and %v", step, got.frame.Size.Height, got.scroll.content.Height, scroll, content)
+			}
+			if got := h.find("foot").frame; got.Origin.Y != foot || got.Size.Height != 30 {
+				t.Fatalf("%s: foot = %v, want it 30 tall at %v", step, got, foot)
+			}
+		}
+		check("content that fits", 50, 50, 70)
+		grow.Set(true)
+		check("a child grows", 150, 150, 170)
+		if got := h.find("last").frame.Size.Height; got != 110 {
+			t.Fatalf("the growing child is %v tall, want 110", got)
+		}
+		empty.Set(true)
+		check("the growing child is gone", 40, 40, 60)
+		empty.Set(false)
+		grow.Set(false)
+		check("nothing grows again", 50, 50, 70)
+		if got := h.find("scroll").scroll.sent.Behavior.NoScroll; !got {
+			t.Fatal("the user can scroll content that fits")
+		}
+		tall.Set(true)
+		check("content that does not fit", 150, 310, 170)
+		if got := h.find("scroll").scroll.sent.Behavior.NoScroll; got {
+			t.Fatal("the user cannot scroll content that does not fit")
+		}
+		grow.Set(true)
+		check("a growing child keeps its size there", 150, 310, 170)
+	})
+
+	t.Run("a Scroll in a FlexContent Scroll scrolls itself", func(t *testing.T) {
+		var scroll *Element
+		h := newHost(t, Size{Width: 200, Height: 200}, func(cx *Scope) Node {
+			scroll = NewElement(cx, Scroll{TestID: "outer", FlexContent: true})
+			scroll.Insert(NewElement(cx, View{Style: Style{Height: Pt(40)}}), nil)
+			inner := NewElement(cx, Scroll{TestID: "inner"})
+			inner.Insert(NewElement(cx, View{Style: Style{Height: Pt(500)}}), nil)
+			scroll.Insert(inner, nil)
+			return View{Style: Style{Height: Pt(200)}, Children: []Node{scroll}}
+		})
+		check := func(outer, wantInner Points) {
+			t.Helper()
+			h.commit()
+			if got := h.find("outer").scroll.content.Height; got != outer {
+				t.Fatalf("outer content = %v, want %v", got, outer)
+			}
+			if got := h.find("inner"); got.frame.Size.Height != wantInner || got.scroll.content.Height != 500 {
+				t.Fatalf("inner is %v tall with %v of content, want %v and 500", got.frame.Size.Height, got.scroll.content.Height, wantInner)
+			}
+		}
+		check(200, 160)
+		scroll.SetProps(PropFlexContent(false))
+		check(540, 500)
+		scroll.SetProps(PropFlexContent(true))
+		check(200, 160)
 	})
 
 	t.Run("FlexShrink merge and style NoShrink on Scroll", func(t *testing.T) {

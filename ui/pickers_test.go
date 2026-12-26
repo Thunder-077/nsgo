@@ -631,6 +631,79 @@ func TestCommandFilterRecyclesRowsWithoutWarning(t *testing.T) {
 			t.Fatalf("Command filter with Class+ClassFunc triggered List reuse-churn warning:\n%s", out)
 		}
 	})
+
+	t.Run("custom-row-recycles-without-warning", func(t *testing.T) {
+		var buf syncLogBuffer
+		oldOut := log.Writer()
+		log.SetOutput(&buf)
+		defer log.SetOutput(oldOut)
+
+		built := 0
+		renderItemCalls := 0
+		selected := ""
+		app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			items := make([]base.CommandItem, 0, 50)
+			for i := range 50 {
+				title := fmt.Sprintf("Task %02d", i)
+				items = append(items, base.CommandItem{
+					ID:          title,
+					Label:       title,
+					Description: fmt.Sprintf("Detail %02d", i),
+					Group:       fmt.Sprintf("Sec %d", i%3),
+				})
+			}
+			return CommandDialog{
+				Open: func() bool { return true },
+				Command: Command{
+					Items:    func() []base.CommandItem { return items },
+					OnSelect: func(id string) { selected = id },
+					RenderItem: func(e base.CommandEntry) core.Node {
+						renderItemCalls++
+						return core.Text{Content: "fallback " + e.Label}
+					},
+					Row: func(cx *core.Scope, row base.CommandRow) core.Node {
+						built++
+						return core.View{
+							Style: core.Style{Direction: core.Row, Gap: 8, FlexGrow: 1},
+							Children: []core.Node{
+								core.Text{ContentFunc: func() string { return row.Entry().Label }},
+								core.Text{ContentFunc: func() string { return row.Entry().Description }},
+							},
+						}
+					},
+				},
+			}
+		}, nsgotest.Size(800, 480))
+		app.Settle()
+
+		initial := built
+		if initial == 0 {
+			t.Fatal("ui.Command.Row builder was never called")
+		}
+		if renderItemCalls != 0 {
+			t.Fatalf("RenderItem was called %d times when Row was set", renderItemCalls)
+		}
+
+		app.Type("role:textbox", "4")
+		app.Settle()
+		app.Type("role:textbox", "7")
+		app.Settle()
+		app.Find("text:Task 47")
+		app.Find("text:Detail 47")
+		app.Find("text:Sec 2")
+
+		app.Key("enter")
+		app.Settle()
+		if selected != "Task 47" {
+			t.Fatalf("Return ran %q, want Task 47", selected)
+		}
+		if built > initial {
+			t.Fatalf("filtering built %d custom rows (initial %d), expected recycled cells", built, initial)
+		}
+		if out := buf.String(); strings.Contains(out, "List.RowType") || strings.Contains(out, "while reusing") {
+			t.Fatalf("Command with custom Row triggered List reuse-churn warning:\n%s", out)
+		}
+	})
 }
 
 // october is the selector of a day of October 2026 by its label.
@@ -869,6 +942,25 @@ func TestColorPickerEyeDropper(t *testing.T) {
 	sampled.Press("label:Pick a color from the screen")
 	if value != core.SetColor(0x00ff00ff) {
 		t.Fatalf("the eyedropper gave %x", value)
+	}
+}
+
+func TestColorPickerHexFieldFocusWinsOverHover(t *testing.T) {
+	app, _ := start(t, desktopEnv, func(*core.Scope) core.Node {
+		return ColorPicker{DefaultValue: 0xff0000ff}
+	})
+	app.Hover("label:Hex color")
+	bar := app.Find("label:Hex color").Parent
+	hovered := bar.Style.BorderColor
+	app.Focus("label:Hex color")
+	focusedHovered := app.Find("label:Hex color").Parent.Style.BorderColor
+	app.HoverOut()
+	focused := app.Find("label:Hex color").Parent.Style.BorderColor
+	if hovered == focused {
+		t.Fatalf("hover border %x equals focus border %x, test cannot tell them apart", hovered, focused)
+	}
+	if focusedHovered != focused {
+		t.Fatalf("focused hovered border = %x, want focus border %x", focusedHovered, focused)
 	}
 }
 

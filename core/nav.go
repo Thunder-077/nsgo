@@ -561,24 +561,25 @@ func (t *Tree) screenConfig(n *node) driver.ScreenConfig {
 	titleColor := driver.ResolveColor(header.Color, n.color, pal)
 	ink := cmpOr(titleColor, n.color)
 	c := driver.ScreenConfig{
-		Title:             sn.title,
-		HeaderHidden:      s.HeaderHidden,
-		HeaderTransparent: s.HeaderTransparent,
-		LargeTitle:        s.HeaderLargeTitle,
-		BackHidden:        s.HeaderBackHidden,
-		OwnBackTitle:      s.HeaderBackTitle,
-		NoPopOnSwipe:      s.NoPopOnSwipe,
-		NoPopOnBack:       s.NoPopOnBack,
-		Background:        driver.ResolveColor(header.Background, ink, pal),
-		TitleColor:        titleColor,
-		TintColor:         driver.ResolveColor(header.TintColor, ink, pal),
-		Animation:         s.Animation,
-		Left:              headerID(sn.left),
-		Right:             headerID(sn.right),
-		TitleView:         headerID(sn.view),
-		TitleFills:        sn.titleFills,
-		Header:            headerID(sn.bar),
-		HeaderHeight:      sn.header,
+		Title:                    sn.title,
+		HeaderHidden:             s.HeaderHidden,
+		HeaderTransparent:        s.HeaderTransparent,
+		HeaderBackgroundOnScroll: s.HeaderBackgroundOnScroll,
+		LargeTitle:               s.HeaderLargeTitle,
+		BackHidden:               s.HeaderBackHidden,
+		OwnBackTitle:             s.HeaderBackTitle,
+		NoPopOnSwipe:             s.NoPopOnSwipe,
+		NoPopOnBack:              s.NoPopOnBack,
+		Background:               driver.ResolveColor(header.Background, ink, pal),
+		TitleColor:               titleColor,
+		TintColor:                driver.ResolveColor(header.TintColor, ink, pal),
+		Animation:                s.Animation,
+		Left:                     headerID(sn.left),
+		Right:                    headerID(sn.right),
+		TitleView:                headerID(sn.view),
+		TitleFills:               sn.titleFills,
+		Header:                   headerID(sn.bar),
+		HeaderHeight:             sn.header,
 
 		TitleFont:           headerFont(sn.titleStyle),
 		LargeTitleFont:      headerFont(sn.largeTitleStyle),
@@ -688,24 +689,42 @@ func (t *Tree) historyDepth() int {
 	return depth
 }
 
+// invalidateBackPlacesFor drops the back handlers' places when n, coming,
+// going or moving, may be what shows one of them, including through a
+// region whose visibility follows its children (keyPlacesOf).
+func (t *Tree) invalidateBackPlacesFor(n *node) {
+	if t.backPlaces == nil {
+		return
+	}
+	if n == nil || n.hoist != nil || (n.owner != nil && n.owner.keyMark == t.backPlacesRound) {
+		t.backPlaces = nil
+		return
+	}
+	for p := n.parent; p != nil && p.kind == 0; p = p.parent {
+		if p.owner != nil && p.owner.keyMark == t.backPlacesRound {
+			t.backPlaces = nil
+			return
+		}
+	}
+}
+
 // backTaken reports whether something besides the stacks' screens and the
 // modals takes back now: an overlay hearing cancel, or a back handler shown
 // whose BackOptions.Takes does not say no. It runs on every commit at the
-// root, so it finds what the user can see only for a handler that would
-// take back.
+// root, so it caches the back handlers' keyPlaces until a relevant scope,
+// modal, hoist, Holder, or DisplayNone changes.
 func (t *Tree) backTaken() bool {
 	if t.topmostCancel(t.view) != nil || t.topOverlay(t.view) != nil || t.framedCancel(t.view) != nil {
 		return true
 	}
-	// Read only the places of the handlers that may take back, and of the
-	// scopes around them that shows looks through: on every commit, the
-	// tree's other owners need no entry.
-	var places *keyPlaces
+	if t.keysChanged {
+		t.backPlaces = nil
+	}
 	for _, b := range t.backs {
 		if b.owner.Disposed() || !t.focusWithin(b.within) || !t.backTakes(b) {
 			continue
 		}
-		if places == nil {
+		if t.backPlaces == nil {
 			round, mark := t.markKeyPlaces()
 			for _, h := range t.backs {
 				if h.owner.Disposed() {
@@ -715,9 +734,10 @@ func (t *Tree) backTaken() bool {
 					mark(s)
 				}
 			}
-			places = t.keyPlacesOf(round)
+			t.backPlaces = t.keyPlacesOf(round)
+			t.backPlacesRound = round
 		}
-		if places.shows(b.owner, true) {
+		if t.backPlaces.shows(b.owner, true) {
 			return true
 		}
 	}

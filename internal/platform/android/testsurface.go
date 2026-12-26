@@ -139,7 +139,11 @@ func (t *testSurface) Pinch(at driver.Point, scales []float32) error {
 }
 
 func (t *testSurface) Scroll(at driver.Point, delta driver.Point) error {
-	return t.do(map[string]any{"op": "scroll", "x": at.X, "y": at.Y, "dx": delta.X, "dy": delta.Y})
+	path := testhost.TouchScroll(at, delta)
+	if path == nil {
+		return nil
+	}
+	return t.do(map[string]any{"op": "scroll", "x": at.X, "y": at.Y, "dx": at.X - path[1].X, "dy": at.Y - path[1].Y})
 }
 
 // Wheel implements testhost.Surface: Android test hosts have no mouse wheel.
@@ -220,6 +224,19 @@ func (t *testSurface) Back() error { return t.do(map[string]any{"op": "back"}) }
 
 func (t *testSurface) SelectTab(id driver.NodeID, index int) error {
 	return t.do(map[string]any{"op": "select-tab", "id": id, "index": index})
+}
+
+// PlacedViews implements testhost.PlacedViewsSurface: the header views, where the screen's toolbar put them.
+func (t *testSurface) PlacedViews(ids []driver.NodeID) (map[driver.NodeID]driver.Point, error) {
+	data, err := t.ask(map[string]any{"op": "placed-views", "ids": ids})
+	if err != nil {
+		return nil, err
+	}
+	var places map[driver.NodeID]driver.Point
+	if err := json.Unmarshal([]byte(data), &places); err != nil {
+		return nil, fmt.Errorf("placed views: %w", err)
+	}
+	return places, nil
 }
 
 // EndWebProcess ends the renderer process of the web view id through WebViewRenderProcess.terminate (API 29+), as the system does to reclaim memory.

@@ -213,6 +213,10 @@ const (
 	FormatASTC4x4Unorm        TextureFormat = TextureFormat(driver.GPUFormatASTC4x4Unorm)
 	FormatASTC4x4UnormSRGB    TextureFormat = TextureFormat(driver.GPUFormatASTC4x4UnormSRGB)
 
+	// BC6H compressed HDR formats: RGB half floats in 16-byte 4x4 blocks, unsigned or signed, gated like the other BC formats by Features.TextureCompressionBC. Alpha samples as 1.
+	FormatBC6HRGBUfloat TextureFormat = TextureFormat(driver.GPUFormatBC6HRGBUfloat)
+	FormatBC6HRGBFloat  TextureFormat = TextureFormat(driver.GPUFormatBC6HRGBFloat)
+
 	// Extended formats: accepted only where Features.ExtendedFormats is set (Device.SupportsFormat).
 	FormatBGRA8UnormSRGB TextureFormat = TextureFormat(driver.GPUFormatBGRA8UnormSRGB)
 	FormatRG11B10Float   TextureFormat = TextureFormat(driver.GPUFormatRG11B10Float)
@@ -457,12 +461,43 @@ const (
 	StageAll      ShaderStageFlags = ShaderStageFlags(driver.GPUStageAll)
 )
 
+// TextureViewDimension is the texture dimension a BindingTexture or BindingStorageTexture entry declares: the shader's texture_2d (with its depth, multisampled and storage forms), texture_2d_array, texture_cube, or texture_3d and texture_storage_3d.
+type TextureViewDimension uint8
+
+const (
+	// ViewDimAny declares no dimension, so the entry takes a texture of any Dimension.
+	ViewDimAny TextureViewDimension = iota
+	ViewDim2D
+	ViewDim2DArray
+	ViewDimCube
+	ViewDim3D
+)
+
+func (v TextureViewDimension) String() string {
+	switch v {
+	case ViewDimAny:
+		return "any"
+	case ViewDim2D:
+		return "2D"
+	case ViewDim2DArray:
+		return "2D array"
+	case ViewDimCube:
+		return "cube"
+	case ViewDim3D:
+		return "3D"
+	default:
+		return fmt.Sprintf("TextureViewDimension(%d)", uint8(v))
+	}
+}
+
 // BindGroupLayoutEntry describes one binding slot in a BindGroupLayout.
 type BindGroupLayoutEntry struct {
 	Binding          uint32
 	Visibility       ShaderStageFlags
 	Type             BindingType
 	HasDynamicOffset bool
+	// ViewDimension, for a texture or storage texture binding, makes CreateBindGroup refuse a texture of another Dimension and CreatePipeline or CreateComputePipeline refuse a shader that declares another texture type there.
+	ViewDimension TextureViewDimension
 }
 
 // BindGroupLayoutDesc configures Device.CreateBindGroupLayoutDesc.
@@ -968,6 +1003,8 @@ const (
 
 // Features reports optional capabilities supported by the active GPU device.
 type Features struct {
+	// ComputeOnly reports that the device runs compute passes and copies but no render passes, so it makes no render pipelines either (Device.SupportsRenderPasses). Only a device NewComputeRenderer made can be.
+	ComputeOnly            bool
 	StorageBuffers         bool
 	StorageTextures        bool
 	Compute                bool
@@ -984,16 +1021,74 @@ type Features struct {
 	StencilTest bool
 	// MipmapGeneration reports support for Device.GenerateMipmaps. Where it is false, build the chain on the CPU (GenerateMipChainRGBA) and upload each level with WriteTextureMip.
 	MipmapGeneration bool
-	// ImportD3D11Shared, ImportDMABuf and ImportIOSurface report support for Device.ImportTexture of ExternalD3D11Shared, ExternalDMABuf and ExternalIOSurface textures (Device.SupportsExternalTexture).
+	// ImportD3D11Shared, ImportDMABuf, ImportIOSurface and ImportCUDA report support for Device.ImportTexture of ExternalD3D11Shared, ExternalDMABuf, ExternalIOSurface and ExternalCUDA textures (Device.SupportsExternalTexture).
 	ImportD3D11Shared bool
 	ImportDMABuf      bool
 	ImportIOSurface   bool
+	ImportCUDA        bool
 	// Texture3D reports support for Dim3D (volume) textures up to Limits.MaxTextureDimension3D per axis (Device.SupportsTexture3D).
 	Texture3D bool
 	// RayQuery reports support for acceleration structures (BLAS/TLAS) and ray queries (Device.SupportsRayQuery).
 	RayQuery bool
 	// RayQueryHardware reports that dedicated hardware traces ray queries, rather than shader cores; implies RayQuery (Device.SupportsHardwareRayQuery).
 	RayQueryHardware bool
+	// PresentMailbox and PresentImmediate report that the view's surface presents with PresentMailbox and PresentImmediate (Device.SetPresentMode); every surface presents with PresentVSync.
+	PresentMailbox   bool
+	PresentImmediate bool
+}
+
+// PresentMode is how a gpu.View's frames reach the display, which Device.SetPresentMode chooses: a VSync setting trades tearing for latency, and a benchmark wants frames the display does not cap.
+type PresentMode uint8
+
+const (
+	// PresentVSync, the default, shows each frame at a display refresh, so OnFrame runs at the display's rate. Every device supports it.
+	PresentVSync PresentMode = PresentMode(driver.GPUPresentVSync)
+	// PresentMailbox shows the newest frame at the next refresh, replacing one still waiting, without tearing; OnFrame runs as fast as the GPU finishes frames (Features.PresentMailbox).
+	PresentMailbox PresentMode = PresentMode(driver.GPUPresentMailbox)
+	// PresentImmediate shows a frame as soon as it is ready, which may tear; OnFrame runs as fast as the GPU finishes frames (Features.PresentImmediate).
+	PresentImmediate PresentMode = PresentMode(driver.GPUPresentImmediate)
+)
+
+// String returns the mode's name, such as "vsync".
+func (m PresentMode) String() string {
+	switch m {
+	case PresentVSync:
+		return "vsync"
+	case PresentMailbox:
+		return "mailbox"
+	case PresentImmediate:
+		return "immediate"
+	default:
+		return fmt.Sprintf("PresentMode(%d)", uint8(m))
+	}
+}
+
+// supportsPresent reports whether a surface with features f presents with m.
+func (f Features) supportsPresent(m PresentMode) bool {
+	switch m {
+	case PresentVSync:
+		return true
+	case PresentMailbox:
+		return f.PresentMailbox
+	case PresentImmediate:
+		return f.PresentImmediate
+	default:
+		return false
+	}
+}
+
+// resolvePresent returns the mode a surface with features f presents with when m is asked for: m where f supports it, else the other unsynchronized mode, so a game's "VSync off" still uncaps its frames, else PresentVSync.
+func (f Features) resolvePresent(m PresentMode) PresentMode {
+	switch {
+	case f.supportsPresent(m):
+		return m
+	case m == PresentMailbox && f.PresentImmediate:
+		return PresentImmediate
+	case m == PresentImmediate && f.PresentMailbox:
+		return PresentMailbox
+	default:
+		return PresentVSync
+	}
 }
 
 // AdapterInfo identifies the active GPU adapter where the platform exposes it.
@@ -1048,6 +1143,7 @@ type DeviceCapabilities struct {
 
 func featuresFromDriver(f driver.GPUFeatures) Features {
 	return Features{
+		ComputeOnly:            f.ComputeOnly,
 		StorageBuffers:         f.StorageBuffers,
 		StorageTextures:        f.StorageTextures,
 		Compute:                f.Compute,
@@ -1064,9 +1160,12 @@ func featuresFromDriver(f driver.GPUFeatures) Features {
 		ImportD3D11Shared:      f.ImportD3D11Shared,
 		ImportDMABuf:           f.ImportDMABuf,
 		ImportIOSurface:        f.ImportIOSurface,
+		ImportCUDA:             f.ImportCUDA,
 		Texture3D:              f.Texture3D,
 		RayQuery:               f.RayQuery,
 		RayQueryHardware:       f.RayQuery && f.RayQueryHardware,
+		PresentMailbox:         f.PresentMailbox,
+		PresentImmediate:       f.PresentImmediate,
 	}
 }
 

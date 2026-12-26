@@ -24,9 +24,11 @@ tvOS와 미니 프로그램에는 웹 뷰가 없습니다. 거기서는 `cx.Env(
 ### 권한과 제한
 
 - **카메라와 마이크**: `Media`를 `core.WebCamera`, `core.WebMicrophone` 또는 둘 다로 하고 `nsgo.yaml`에 권한을 선언합니다([권한](permissions.md)). 웹에서는 다른 사이트의 페이지만 캡처할 수 있으며, 출처 없이 로드되는 HTML은 캡처할 수 없습니다.
+- **포인터 잠금**: macOS, Windows, Linux와 웹에서는 게임이나 3D 뷰어를 위해 페이지가 브라우저에서처럼 클릭 후 포인터를 잠글 수 있고, Escape로 풀립니다. Mac App Store 빌드(`nsgo build -channel store`)와 iOS는 거부합니다. WebKit은 비공개 API로만 허용할 수 있어 App Review에서 거절될 수 있기 때문입니다. Android의 웹 뷰도 거부합니다.
 - **페이지가 불러올 수 있는 것**: `Subresources`는 스크립트, 이미지, 요청을 제한합니다. 직접 쓰지 않은 HTML에는 `&core.WebSubresources{Schemes: []string{"data"}}` 등.
 - **페이지가 갈 수 있는 곳**: `AllowNavigation`은 뷰 하나를 `[]string{"example.com", "*.example.com"}` 같은 호스트로 제한합니다. 대상은 소스, `Ref.Load`, 최상위에서 이동하는 페이지입니다. `Access`가 있는 범위에서는 범위가 허용하는 호스트를 좁힐 뿐 넓히지 않으며, 빈 목록은 모든 웹 페이지를 거부합니다. 목록에 없는 기본 URL은 HTML에서 빠지고, `WebViewCapabilities().FilterNavigation`이 false인 대상(웹)에서는 목록이 `"*"`가 아니면 URL 소스가 `core.ErrWebRestrictionUnsupported`로 안전하게 실패합니다.
 - **팝업**: `OnOpenWindow`가 새 창 요청을 받습니다. URL을 직접 열거나 무시합니다.
+- **전체 화면**: 페이지와 `allow="fullscreen"`이 있는 프레임은 브라우저에서처럼 요소를 전체 화면으로 표시할 수 있고, `OnFullScreenChange`가 시작과 종료를 앱에 알립니다. macOS와 iOS는 요소를 별도의 창에 표시합니다. Windows와 Linux에서는 앱의 창이 전체 화면이 되지만 요소는 뷰만 채우므로, 종료될 때까지 뷰가 창을 채우게 하세요. Android는 전체 화면을 거부합니다 ([#5707](https://github.com/nsgo-dev/nsgo/issues/5707)).
 - **다운로드**: `OnDownload`는 앱 데이터 폴더에 파일을 저장하며, 없으면 다운로드가 취소됩니다.
 - **소리**: `Muted`는 페이지를 음소거합니다.
 - **휴대폰 레이아웃**: `Mobile`은 데스크톱에서 페이지를 휴대폰처럼 보여 줍니다.

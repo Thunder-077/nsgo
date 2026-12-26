@@ -33,6 +33,28 @@ d.SetFillGradient(core.CanvasLinear(0, 0, float32(size.Width), 0,
 - `FillFromView` dan `StrokeFromView` mengambil warna dari tema.
 - `Em` mengukur kanvas dalam em font, sehingga ikut berskala dengan teks.
 
+### Bayangan dan gradien lembut
+
+Bayangan atau gradien yang lebar dan samar bisa memperlihatkan undakan, karena warna layar punya 256 tingkat per kanal. `SetDither(true)` menyembunyikannya dengan pola tetap yang kurang dari satu tingkat:
+
+```go
+d.Save().SetDither(true).SetShadow(core.RGBA(0x1e1b4b, 0.1), 0, 20, 60).
+	SetFillColor(core.RGB(0xffffff)).FillRect(40, 40, 240, 140).Restore()
+```
+
+Secara bawaan nonaktif. Yang di-dither bergantung pada platform; sisanya digambar seperti tanpa pengaturan ini:
+
+| Platform | Bayangan | Gradien | Isian shader |
+| --- | --- | --- | --- |
+| Linux | Ya | Ya | Ya |
+| Platform Apple | Ya | Sudah dilakukan sistem | Ya |
+| Windows | Tidak | Tidak | Ya |
+| Web | Tidak | Tergantung browser | Ya |
+| Android, HarmonyOS, mini program | Tidak | Tidak | Tidak |
+
+- Warna solid tetap tepat. Warna tembus pandang yang dijaga tetap oleh gradien atau shader bisa berselang-seling di antara dua tingkat terdekatnya.
+- Di platform Apple, bayangan hanya di-dither pada operasi komposisi bawaan, source-over.
+
 ## Teks dan gambar
 
 - `FillTextBox` membungkus teks pada lebar tertentu; `MeasureText` mengukurnya dengan font aplikasi.
@@ -166,4 +188,14 @@ d.ClearShader()
 
 ## Mengekspor gambar
 
-`cx.RenderDrawing(d, size, scale, done)` mengubah gambar menjadi `image.Image` tanpa jendela, siap disimpan sebagai PNG. `cx.Env().CanRenderDrawings()` memberi tahu apakah platform mendukungnya.
+`cx.RenderDrawing(d, size, scale, done)` mengubah gambar menjadi `image.Image` tanpa jendela, siap disimpan sebagai PNG. `cx.Env().CanRenderDrawings()` memberi tahu apakah platform mendukungnya. Rekam gambarnya dengan `cx.NewDrawing()`, yang mengukur teks dengan font platform seperti kanvas, sehingga teks yang dipusatkan dan dibungkus jatuh di tempat yang sama seperti di layar.
+
+```go
+d := cx.NewDrawing()
+d.SetTextAlign(core.TextAlignCenter).FillText("Score 1200", 300, 50, core.Font{Size: 32})
+cx.RenderDrawing(d, core.Size{Width: 600, Height: 100}, 2, func(img image.Image, err error) {
+	if err == nil {
+		saveCard(img)
+	}
+})
+```

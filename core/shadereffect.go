@@ -47,8 +47,9 @@ type ShaderEffect struct {
 	// Paused stops a WGSL program's nsh.time; PausedFunc follows the graph.
 	Paused     bool
 	PausedFunc func() bool
-	// OnError receives an error when the program cannot run or the
-	// platform does not draw shaders (matching errors.ErrUnsupported).
+	// OnError receives an error when the program cannot run, the
+	// platform does not draw shaders (matching errors.ErrUnsupported) or,
+	// on Linux, there is no GPU memory to draw this one.
 	OnError   func(err error)
 	Class     string
 	Style     Style
@@ -83,8 +84,9 @@ type ShaderTransition struct {
 	MaxSampleOffset float64
 	Paused          bool
 	PausedFunc      func() bool
-	// OnError receives an error when the program cannot run or the
-	// platform does not draw shaders (matching errors.ErrUnsupported).
+	// OnError receives an error when the program cannot run, the
+	// platform does not draw shaders (matching errors.ErrUnsupported) or,
+	// on Linux, there is no GPU memory to draw this one.
 	OnError   func(err error)
 	Class     string
 	Style     Style
@@ -517,8 +519,9 @@ func (t *Tree) navigate(n *node, top *node) {
 	if m := t.pageMotions[n]; m != nil {
 		t.endPageMotion(n, m, true)
 	}
-	shader := t.navShader(n, page.screen.screen.TransitionShader, !pushed)
-	t.beginPageMotion(n, last, top, page, !pushed, shader)
+	instant := !pushed && t.instantBack
+	shader := !instant && t.navShader(n, page.screen.screen.TransitionShader, !pushed)
+	t.beginPageMotion(n, last, top, page, !pushed, shader, instant)
 }
 
 // emitFx sends n's shader when it changed.

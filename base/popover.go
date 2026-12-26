@@ -54,24 +54,25 @@ type Popover struct {
 	Label         string
 	LabelFunc     func() string
 	TestID        string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // Render implements core.Node.
 func (p Popover) Render(cx *core.Scope) core.Node {
 	st := newPopup(cx, p.Open, p.DefaultOpen, p.OnOpenChange, p.OnOpen, p.OnClose)
 	st.onCancel = p.OnCancel
+	anchor, panel := new(core.Ref), new(core.Ref)
+	st.focusBack(cx, anchor, panel)
 	m := newPopupMotion(cx, st.open, parts.Part{Class: p.StartingClass, Style: p.StartingStyle},
 		parts.Part{Class: p.EndingClass, Style: p.EndingStyle})
 	st.lifecycle(cx, m.shown.Get)
-	anchor, panel := new(core.Ref), new(core.Ref)
-	st.focusBack(cx, anchor, panel)
 	outside := func() { st.cancel(ReasonPressOutside, p.NoCloseOnPressOutside) }
 	around := popupBar(cx)
 	return core.Group{
-		barTrigger(cx, around, core.View{Ref: anchor, Class: p.Class, Style: p.Style, StyleFunc: p.StyleFunc, Label: p.Label, LabelFunc: p.LabelFunc, TestID: p.TestID, OnLayout: p.OnLayout, Tooltip: p.Tooltip, Role: core.RoleButton,
+		barTrigger(cx, around, core.View{Ref: anchor, Class: p.Class, Style: p.Style, StyleFunc: p.StyleFunc, Label: p.Label, LabelFunc: p.LabelFunc, TestID: p.TestID, OnLayout: p.OnLayout, OnFocusIn: p.OnFocusIn, OnFocusOut: p.OnFocusOut, Tooltip: p.Tooltip, Role: core.RoleButton,
 			Expanded: st.open, ShowsExpanded: true, Disabled: p.Disabled,
 			OnPress: func(core.PressEvent) {
 				if p.OnPress != nil && !core.Untracked(cx, st.open) && !p.OnPress() {

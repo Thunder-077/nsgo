@@ -4,6 +4,7 @@ package linux
 
 import (
 	"runtime"
+	"slices"
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -24,8 +25,8 @@ var clipboardWrite struct {
 	content uintptr
 }
 
-// writeClipboardText answers an ItemSetClipboard. A sensitive text goes with x-kde-passwordManagerHint set to secret, which KDE's Klipper and other clipboard managers read as a password manager's and leave out of their history. With primary set it replaces the primary selection instead.
-func (w *window) writeClipboardText(text string, sensitive, primary bool) {
+// writeClipboardText answers an ItemSetClipboard, with its HTML unless "". A sensitive text goes with x-kde-passwordManagerHint set to secret, which KDE's Klipper and other clipboard managers read as a password manager's and leave out of their history. With primary set its text replaces the primary selection instead.
+func (w *window) writeClipboardText(text, html string, sensitive, primary bool) {
 	if primary {
 		clip := displayPrimaryClipboard()
 		if clip == 0 {
@@ -43,12 +44,16 @@ func (w *window) writeClipboardText(text string, sensitive, primary bool) {
 		return
 	}
 	forgetClipboardWrite()
-	if !sensitive {
+	reps := []driver.ClipboardRepresentation{{Type: "text/plain", Data: []byte(text)}}
+	if html != "" {
+		reps = append(reps, driver.ClipboardRepresentation{Type: "text/html", Data: []byte(html)})
+	}
+	if sensitive {
+		reps = append(reps, driver.ClipboardRepresentation{Type: "x-kde-passwordManagerHint", Data: []byte("secret")})
+	}
+	if len(reps) == 1 {
 		gdkClipboardSetText(clip, cstr(text))
-	} else if !w.setClipboardItem(driver.ClipboardItem{Representations: []driver.ClipboardRepresentation{
-		{Type: "text/plain", Data: []byte(text)},
-		{Type: "x-kde-passwordManagerHint", Data: []byte("secret")},
-	}}) {
+	} else if !w.setClipboardItem(driver.ClipboardItem{Representations: reps}) {
 		return
 	}
 	// GDK answers the provider while this process owns the clipboard; the reference keeps its address from being reused by another.
@@ -172,7 +177,39 @@ func (w *window) nextAlert() {
 			gtkAlertDialogSetCancelButton(dialog, int32(cancel))
 		}
 	}
+	before := w.dialogs()
 	gtkAlertDialogChoose(dialog, w.toplevel(), 0, cbAlertChosen, w.handle)
+	if dismissible(&a) {
+		return
+	}
+	// GTK's alerts close on Escape and the window manager's close with no way to say otherwise, so the window GTK just made for this one refuses to.
+	for _, d := range w.dialogs() {
+		if !slices.Contains(before, d) {
+			gSignalConnect(d, "close-request", cbAlertStays, 0)
+		}
+	}
+}
+
+// dismissible reports whether the user may close a without choosing one of its actions.
+func dismissible(a *driver.AlertConfig) bool {
+	return a.Cancelable || len(a.Actions) == 0 || slices.ContainsFunc(a.Actions, func(act driver.AlertAction) bool { return act.Role == driver.AlertCancel })
+}
+
+// alertStaysCallback keeps an alert open when something other than its buttons would close it.
+func alertStaysCallback(dialog, data uintptr) int32 { return 1 }
+
+// dialogs lists the windows GTK shows over w's.
+func (w *window) dialogs() []uintptr {
+	var out []uintptr
+	tops := gtkWindowGetToplevels()
+	for i := range gListModelGetNItems(tops) {
+		win := gListModelGetItem(tops, i)
+		if gtkWindowGetTransientFor(win) == w.toplevel() {
+			out = append(out, win)
+		}
+		gObjectUnref(win) // GTK holds its toplevels
+	}
+	return out
 }
 
 func alertChosenCallback(dialog uintptr, result uintptr, data uintptr) {

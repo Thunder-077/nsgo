@@ -21,13 +21,13 @@ ui.Input{
 }
 ```
 
-- `Masked` hides characters; `Multiline` wraps and grows.
-- `Readonly` allows selecting but not editing; `Disabled` turns it off.
-- `KeyboardType` picks the phone keyboard, such as `core.KeyboardEmail`.
+- `Masked` (`MaskedFunc`) hides characters; `Multiline` wraps and grows.
+- `Readonly` (`ReadonlyFunc`) allows selecting but not editing; `Disabled` turns it off.
+- `KeyboardType` (`KeyboardTypeFunc`) picks the phone keyboard, such as `core.KeyboardEmail`; `ReturnKeyType` (`ReturnKeyTypeFunc`) and `SubmitBehavior` (`SubmitBehaviorFunc`) update what Return shows and does in place without losing focus or selection.
 - `AutoComplete` tells the system what to autofill.
 - `MaxLength` caps the length.
 - `OnKeyPress` and `OnPaste` hear keys and pastes; with `PasteBehavior: core.PasteReport`, call `Ref.InsertText` to replace the selection or insert at the caret as one edit obeying single-line, `MaxLength`, `Readonly` and `Disabled` rules without firing another paste.
-- `OnContextMenu` replaces the platform's edit menu with your own: on a right-click, Control-click or the menu key, and the touch edit menu on iOS 16 and later and Android. Selection stays native. `Ref.EditActions` says which of `Cut`, `Copy`, `Paste`, `SelectAll`, `Undo` and `Redo` the field offered, and `Ref` runs them. A field in a `ContextMenu`'s trigger opens that menu instead.
+- `OnContextMenu` replaces the platform's edit menu with your own: on a right-click, Control-click or the menu key, and the touch edit menu on iOS 16 and later and Android (`ContextMenuEvent.Anchor` gives the selected lines' or field's vertical band so a menu opens beside the text rather than over it). Selection stays native. `Ref.EditActions` says which of `Cut`, `Copy`, `Paste`, `SelectAll`, `Undo` and `Redo` the field offered, and `Ref` runs them. A field in a `ContextMenu`'s trigger opens that menu instead.
 - `Suggest` with a `ui.SuggestList` offers completions after `@` or another trigger.
 
 ## Sending a draft
@@ -59,7 +59,7 @@ return core.VStack(core.Style{},
 )
 ```
 
-`chat.Composer` waits for the commit for you, including in drafts with inline tokens. `base.TokenInput.OnCompositionChange` reports the end after updating the token draft.
+`chat.Composer` waits for the commit for you, including in drafts with inline tokens. Return sends its draft on desktops and breaks the line on phones and tablets, unless `SubmitBehavior` says otherwise; `SubmitBehaviorFunc` follows a "Press Return to send" setting while the user writes. `base.TokenInput.OnCompositionChange` reports the end after updating the token draft.
 
 ## Focus and the keyboard
 
@@ -98,6 +98,20 @@ core.Scroll{Behavior: core.ScrollBehavior{
 - `ui.Select`: one of many, in a dropdown or sheet.
 - `ui.NumberInput`: a number with `Min`, `Max`, `Step` and `Precision`.
 - `ui.DatePicker` (`DefaultMonth` is the month an empty one opens on), `ui.TimeField`, `ui.ColorPicker`, `ui.TagInput` and `ui.OtpInput` (`Validation: base.OtpInputAlphanumeric` takes letters as well as digits).
+
+What is typed in a `ui.TagInput` becomes a tag on Return, at a comma or when the field loses focus, and what `Accept` refuses stays as text. `OnDraftChange` hears that text, so Save can stop on it rather than leave it out:
+
+```go
+draft := core.NewSignal(cx, "")
+ui.TagInput{Label: "Domains", Tags: domains.Get, OnChange: domains.Set, Accept: validDomain, OnDraftChange: draft.Set}
+ui.Button{Text: "Save", OnPress: func() {
+	if draft.Get() != "" {
+		problem.Set("Finish or remove " + draft.Get())
+		return
+	}
+	save(domains.Get())
+}}
+```
 
 ```go
 notifications := core.NewSignal(cx, true)

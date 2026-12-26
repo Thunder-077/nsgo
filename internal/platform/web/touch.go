@@ -23,8 +23,10 @@ type fingers struct {
 }
 
 func (s *surface) listenTouches(ls *listeners) {
-	for _, name := range []string{"pointerdown", "pointermove", "pointerup", "pointercancel"} {
-		ls.add(s.host, name, true, s.finger)
+	ls.add(s.host, "pointerdown", true, s.finger)
+	// A finger that went down on the host is followed wherever it goes.
+	for _, name := range []string{"pointermove", "pointerup", "pointercancel"} {
+		ls.add(js.Global(), name, true, s.finger)
 	}
 	passive := map[string]any{"passive": true}
 	start := js.FuncOf(func(_ js.Value, args []js.Value) any {
@@ -126,7 +128,7 @@ func (s *surface) touchBlocksScroll(target js.Value) bool {
 			}
 			continue
 		}
-		if v.events.Has(driver.EventTouch) {
+		if v.takesTouches() {
 			return v.touchAction() == "none"
 		}
 	}
@@ -142,7 +144,7 @@ func (s *surface) finger(e js.Value) {
 	switch e.Get("type").String() {
 	case "pointerdown":
 		// A pen touches with its tip (button 0) or its eraser end (5).
-		if b := e.Get("button").Int(); i >= 0 || (b != 0 && b != domEraserButton) || !s.listensTouches() {
+		if b := e.Get("button").Int(); i >= 0 || (b != 0 && b != domEraserButton) || !s.listensTouches() || onThumb(e.Get("target")) {
 			return
 		}
 		phase = driver.GestureBegan

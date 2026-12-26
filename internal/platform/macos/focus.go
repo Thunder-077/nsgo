@@ -98,16 +98,15 @@ func activates(event objc.ID) bool {
 
 // focusable reports whether v may take the keyboard focus.
 func (v *view) focusable() bool {
-	return v.kind != driver.KindInput && v.viewProps().FocusStop(v.events) && v.inFocusScope()
+	return v.kind != driver.KindInput && v.viewProps().FocusStop(v.events) && !v.isDisabledInTree() && v.inFocusScope()
 }
 
 func (v *view) inFocusScope() bool {
 	if v.native == 0 || objc.Send[bool](v.native, sel("isHiddenOrHasHiddenAncestor")) || v.native.Send(selWindow) == 0 {
 		return false
 	}
-	if n := len(v.surface.modals); n > 0 {
-		top := v.surface.modals[n-1]
-		return v.isLogicalDescendantOf(top)
+	if top := v.surface.newestModal(); top != nil {
+		return v.isLogicalDescendantOf(top) || v.above(top)
 	}
 	return true
 }
@@ -126,8 +125,8 @@ func (v *view) isLogicalDescendantOf(ancestor *view) bool {
 	return false
 }
 
-// nsViewInLogicalScope reports whether native view n lies inside scope
-// logically (handling views in overlay panels whose logical parent is in the
+// nsViewInLogicalScope reports whether native view n lies inside scope or above
+// it logically (handling views in overlay panels whose logical parent is in the
 // owner window).
 func (s *surface) nsViewInLogicalScope(n objc.ID, scope *view) bool {
 	if n == 0 || scope == nil || scope.native == 0 {
@@ -138,7 +137,7 @@ func (s *surface) nsViewInLogicalScope(n objc.ID, scope *view) bool {
 	}
 	for cur := n; cur != 0; cur = cur.Send(selSuperview) {
 		if v := views[cur]; v != nil && v.surface == s {
-			return v.isLogicalDescendantOf(scope)
+			return v.isLogicalDescendantOf(scope) || v.above(scope)
 		}
 	}
 	return false
@@ -156,19 +155,19 @@ func (v *view) isDisabledInTree() bool {
 
 func (v *view) isTabStop() bool {
 	if v.input != nil {
-		return !v.viewProps().Disabled && !v.input.fs.Config.Disabled && !v.input.fs.Config.Readonly && v.inFocusScope()
+		return !v.input.fs.Config.Disabled && !v.isDisabledInTree() && v.inFocusScope()
 	}
 	return v.focusable()
 }
 
-// focusScopeOf returns the innermost visible FocusScope ancestor of v within the topmost modal (or surface root), along with whether any ancestor above that scope is disabled, or nil when v is not inside one or is outside the topmost modal.
+// focusScopeOf returns the innermost visible FocusScope ancestor of v within the topmost modal or an overlay above it (or within the surface root), along with whether any ancestor above that scope is disabled, or nil when v is not inside one or is under the topmost modal.
 func (s *surface) focusScopeOf(v *view) (*view, bool) {
 	if v == nil || v.native == 0 {
 		return nil, false
 	}
-	var modal *view
-	if n := len(s.modals); n > 0 {
-		modal = s.modals[n-1]
+	modal := s.newestModal()
+	if modal != nil && !v.isLogicalDescendantOf(modal) && !v.above(modal) {
+		return nil, false
 	}
 	var scope *view
 	ancestorDisabled := false
@@ -182,12 +181,10 @@ func (s *surface) focusScopeOf(v *view) (*view, bool) {
 		if scope == nil && p.viewProps().FocusScope {
 			scope = p
 		}
-		if modal != nil && p == modal {
-			return scope, ancestorDisabled
+		// What is around the modal confines nothing.
+		if modal != nil && modal.isLogicalDescendantOf(p.up) {
+			break
 		}
-	}
-	if modal != nil {
-		return nil, false
 	}
 	return scope, ancestorDisabled
 }
@@ -246,7 +243,7 @@ func (s *surface) tabInFocusScope(current *view, backward bool) bool {
 			next = (i + 1) % len(stops)
 		}
 	}
-	stops[next].focus()
+	stops[next].tabTo()
 	return true
 }
 
@@ -276,21 +273,23 @@ func (s *surface) buildKeyLoop(activeWindow objc.ID) *keyLoop[objc.ID] {
 	}
 	order := &keyLoop[objc.ID]{rawNext: rawKeyViewNext}
 	// Collect visible overlays with TabAfter: both in-window overlays under root
-	// (or topmost modal) and overlays adopted into overlay panels.
+	// (or in or above the topmost modal) and overlays adopted into overlay panels.
 	scope := root
-	if n := len(s.modals); n > 0 {
-		scope = s.modals[n-1]
+	if modal := s.newestModal(); modal != nil {
+		scope = modal
 	}
 	var overlays []*view
-	subs := scope.childHost().Send(selSubviews)
-	for i := range objc.Send[uint](subs, sel("count")) {
-		sub := subs.Send(sel("objectAtIndex:"), i)
-		if v := views[sub]; v != nil && v.native == sub && v.up == scope && v.viewProps().TabAfter != 0 && !v.viewStyle().Hidden {
-			overlays = append(overlays, v)
+	for host := scope; host != nil; host = host.up {
+		subs := host.childHost().Send(selSubviews)
+		for i := range objc.Send[uint](subs, sel("count")) {
+			sub := subs.Send(sel("objectAtIndex:"), i)
+			if v := views[sub]; v != nil && v.native == sub && v.up == host && v.viewProps().TabAfter != 0 && !v.viewStyle().Hidden && (host == scope || v.above(scope)) {
+				overlays = append(overlays, v)
+			}
 		}
 	}
 	for _, v := range panels {
-		if v.isLogicalDescendantOf(scope) && v.viewProps().TabAfter != 0 && !v.viewStyle().Hidden && !slices.Contains(overlays, v) {
+		if (v.isLogicalDescendantOf(scope) || v.above(scope)) && v.viewProps().TabAfter != 0 && !v.viewStyle().Hidden && !slices.Contains(overlays, v) {
 			overlays = append(overlays, v)
 		}
 	}
@@ -373,8 +372,8 @@ func (s *surface) tab(from objc.ID, backward bool) bool {
 		return false
 	}
 	scope := s.rootView()
-	if n := len(s.modals); n > 0 {
-		scope = s.modals[n-1]
+	if modal := s.newestModal(); modal != nil {
+		scope = modal
 	}
 	if scope == nil {
 		return false
@@ -395,13 +394,13 @@ func (s *surface) tab(from objc.ID, backward bool) bool {
 		}
 		if v := views[next]; v != nil && v.surface == s {
 			if v.input != nil {
-				if next != v.input.field || v.isDisabledInTree() || !v.isTabStop() {
+				if next != v.input.field || !v.isTabStop() {
 					continue
 				}
-				v.focus()
+				v.tabTo()
 				return true
 			}
-			if next != v.native || v.isDisabledInTree() || !v.focusable() {
+			if next != v.native || !v.focusable() {
 				continue
 			}
 			v.focus()
@@ -445,7 +444,7 @@ func (v *view) focus() {
 		return
 	}
 	if v.input != nil {
-		if !v.viewProps().Disabled && !v.input.fs.Config.Disabled {
+		if !v.input.fs.Config.Disabled && !v.isDisabledInTree() {
 			v.input.focus()
 		}
 		return
@@ -471,6 +470,16 @@ func (v *view) focus() {
 	w.Send(selMakeFirstResponer, v.native)
 }
 
+// tabTo focuses v as Tab reaches it, which selects a single-line field's whole text, as in any AppKit window, unless a selection set before waits for the focus.
+func (v *view) tabTo() {
+	in := v.input
+	all := in != nil && !in.multiline && in.pendingSelection == nil
+	v.focus()
+	if all && in.editor() != 0 {
+		in.selectRange(driver.TextRange{End: int(objc.Send[uint](in.editor().Send(selString), selLength))})
+	}
+}
+
 // blur takes focus only from this view, leaving another responder alone.
 func (v *view) blur() {
 	if v.input != nil {
@@ -481,6 +490,14 @@ func (v *view) blur() {
 			// The keyboard focus goes back to the window.
 			p.focused = false
 		}
+	}
+}
+
+// blurWithin takes the focus from v and from the views and inputs in it, as it is disabled.
+func (v *view) blurWithin() {
+	v.unfocusLeavingInputs()
+	if f := views[v.surface.firstResponder()]; f != nil && f.surface == v.surface && f.input == nil && f.isLogicalDescendantOf(v) {
+		f.blur()
 	}
 }
 
@@ -550,8 +567,21 @@ func (s *surface) reportWebFocus() {
 	}
 }
 
-// modalCame remembers what had the focus as modal v came: a field's
-// NSTextField rather than the shared field editor it edits in.
+// newestModal returns the last modal that shows, or nil: one hidden with the page it is in covers nothing.
+func (s *surface) newestModal() *view { return newestShown(s.modals) }
+
+func newestShown(modals []*view) *view {
+	for _, m := range slices.Backward(modals) {
+		if !objc.Send[bool](m.native, sel("isHiddenOrHasHiddenAncestor")) {
+			return m
+		}
+	}
+	return nil
+}
+
+// modalCame remembers what had the focus as modal v came, a field's
+// NSTextField rather than the shared field editor it edits in, and takes
+// the focus off it.
 func (s *surface) modalCame(v *view) {
 	first := s.firstResponder()
 	if objc.Send[bool](first, sel("isKindOfClass:"), apple.Class("NSTextView")) &&
@@ -563,10 +593,15 @@ func (s *surface) modalCame(v *view) {
 		v.focusBefore = first.Send(sel("retain"))
 	}
 	s.modals = append(s.modals, v)
+	// What the modal covers no longer hears the keys. The focus stays where it is in an embedding host's own views and in what shows above the modal, such as a Topmost overlay or an overlay's panel.
+	if back := v.focusBefore; back != 0 && back != s.native && s.newestModal() == v && objc.Send[bool](back, sel("isDescendantOf:"), s.native) && !views[back].above(v) {
+		s.makeFirstResponder(0)
+	}
 }
 
 // modalGone gives the focus back to what had it as modal v came, if it
 // fell to the window or the surface meanwhile and that can still take it.
+// While a newer modal still covers that, the modal remembers it instead.
 func (s *surface) modalGone(v *view) {
 	i := slices.Index(s.modals, v)
 	if i < 0 {
@@ -587,12 +622,22 @@ func (s *surface) modalGone(v *view) {
 			return
 		}
 	}
+	if m := newestShown(s.modals[i:]); m != nil {
+		if m.focusBefore == 0 || m.focusBefore == s.native {
+			m.focusBefore.Send(selRelease)
+			m.focusBefore = back.Send(sel("retain"))
+		}
+		return
+	}
 	first := s.firstResponder()
 	if first != 0 && first != s.window && first != s.native && first != s.focusWindow() {
 		return
 	}
 	if back.Send(selWindow) != s.window || !objc.Send[bool](back, sel("acceptsFirstResponder")) {
 		return
+	}
+	if b := views[back]; b != nil && b.isDisabledInTree() {
+		return // disabled while the modal covered it
 	}
 	s.makeFirstResponder(back)
 	// A field comes back with the caret at the end, its text unselected.

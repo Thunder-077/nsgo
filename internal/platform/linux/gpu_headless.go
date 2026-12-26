@@ -12,6 +12,7 @@ import (
 	"github.com/ebitengine/purego"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/cuda"
 	"github.com/nsgo-dev/nsgo/internal/platform/glgpu"
 	"github.com/nsgo-dev/nsgo/internal/platform/imagedecode"
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
@@ -34,6 +35,7 @@ type headlessGPU struct {
 	fbo, color, depth uint32
 	msaa              glgpu.SwapchainMSAA
 	width, height     int32
+	lost              bool // whether it reported GPUEventDeviceLost
 }
 
 var _ driver.GPUHeadless = (*headlessGPU)(nil)
@@ -44,19 +46,19 @@ func init() { driver.GPUHeadlessHost = headlessHost{} }
 type headlessHost struct{}
 
 func (headlessHost) NewGPUHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driver.GPUEvent)) (driver.GPUHeadless, error) {
-	// For compute-only 1x1 headless sessions without a depth buffer, prefer hardware
-	// Vulkan 1.2+ compute (and VK_KHR_ray_query / VK_KHR_acceleration_structure when
-	// present), falling back cleanly to EGL OpenGL 4.3+ / ES 3.1 (#4695).
-	if width == 1 && height == 1 && cfg.DepthFormat == driver.GPUFormatUndefined {
-		if vk, err := vkgpu.NewHeadless(cfg, width, height, emit); err == nil {
-			return vk, nil
-		}
-	}
 	h, err := newGPUHeadless(cfg, width, height, emit)
 	if err != nil {
 		return nil, err
 	}
 	return h, nil
+}
+
+// NewGPUHeadlessCompute prefers hardware Vulkan 1.2+ compute, with VK_KHR_ray_query and VK_KHR_acceleration_structure where present, and falls back to the device that draws (#4695).
+func (h headlessHost) NewGPUHeadlessCompute(cfg driver.GPUViewConfig, emit func(*driver.GPUEvent)) (driver.GPUHeadless, error) {
+	if vk, err := vkgpu.NewHeadless(cfg, 1, 1, emit); err == nil {
+		return vk, nil
+	}
+	return h.NewGPUHeadless(cfg, 1, 1, emit)
 }
 
 // EGL's names, as egl.h and its extensions give them.
@@ -277,6 +279,8 @@ func (h *headlessGPU) start(cfg driver.GPUViewConfig, opts headlessOptions) erro
 	}
 	importer := newEGLImporter()
 	feat.ImportDMABuf = importer != nil
+	cu := cuda.ForCurrentGL()
+	feat.ImportCUDA = cu != nil
 	h.gl = glgpu.NewContext(api, es, 1, lim, feat)
 	vendor := goString(glGetString(gpuGLVendor))
 	version := goString(glGetString(glgpu.GLVersion))
@@ -290,6 +294,9 @@ func (h *headlessGPU) start(cfg driver.GPUViewConfig, opts headlessOptions) erro
 	}
 	if importer != nil {
 		h.gl.SetImporter(importer)
+	}
+	if cu != nil {
+		h.gl.SetCUDA(cu)
 	}
 	if err := h.makeSurface(cfg); err != nil {
 		return err
@@ -338,12 +345,27 @@ func (h *headlessGPU) makeSurface(cfg driver.GPUViewConfig) error {
 		gl.BindTexture(glgpu.GLTexture2D, 0)
 		return t
 	}
+	outOfMemory := func() error {
+		if h.gl.RanOutOfMemory() {
+			return fmt.Errorf("OpenGL ran out of memory making the %dx%d surface", h.width, h.height)
+		}
+		return nil
+	}
+	if !h.gl.HasMemory() {
+		return outOfMemory()
+	}
 	h.color = texture(driver.GPUFormatRGBA8Unorm)
+	if err := outOfMemory(); err != nil {
+		return err
+	}
 	h.fbo = gl.GenFramebuffer()
 	gl.BindFramebuffer(glgpu.GLFramebuffer, h.fbo)
 	gl.FramebufferTexture2D(glgpu.GLFramebuffer, glgpu.GLColorAttachment0, glgpu.GLTexture2D, h.color, 0)
 	if depth.IsDepth() {
 		h.depth = texture(depth)
+		if err := outOfMemory(); err != nil {
+			return err
+		}
 		attach := uint32(glgpu.GLDepthAttachment)
 		if depth == driver.GPUFormatDepth24PlusStencil8 {
 			attach = glgpu.GLDepthStencilAttach
@@ -354,10 +376,10 @@ func (h *headlessGPU) makeSurface(cfg driver.GPUViewConfig) error {
 		return fmt.Errorf("OpenGL could not make the %dx%d surface (framebuffer status %#x)", h.width, h.height, status)
 	}
 	if cfg.SampleCount == 4 && h.gl.Features().MSAA4x {
-		_ = h.msaa.Ensure(gl, h.width, h.height, 4, driver.GPUFormatRGBA8Unorm, depth)
+		_ = h.msaa.Ensure(h.gl, h.width, h.height, 4, driver.GPUFormatRGBA8Unorm, depth)
 		gl.BindFramebuffer(glgpu.GLFramebuffer, h.fbo)
 	}
-	return nil
+	return outOfMemory()
 }
 
 // stop lets every OpenGL object and the context go, on the render goroutine.
@@ -427,6 +449,10 @@ func (h *headlessGPU) run(frame driver.GPUFrame) {
 	}
 	for _, rb := range readbacks {
 		h.emit(&driver.GPUEvent{Kind: driver.GPUEventReadback, Generation: h.gl.Generation(), ReadbackID: rb.ID, Pixels: rb.Pixels, Message: rb.ErrMsg})
+	}
+	if !h.lost && h.gl.RanOutOfMemory() {
+		h.lost = true
+		h.emit(&driver.GPUEvent{Kind: driver.GPUEventDeviceLost, Generation: h.gl.Generation(), LostReason: driver.GPULostOutOfMemory, Message: "OpenGL ran out of memory"})
 	}
 	for _, batch := range h.gl.DrainTimings(false) {
 		h.emit(&driver.GPUEvent{Kind: driver.GPUEventPassTimings, Generation: h.gl.Generation(), PassTimings: batch})

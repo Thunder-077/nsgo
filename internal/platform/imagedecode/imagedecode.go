@@ -50,8 +50,9 @@ const (
 	// larger is drawn smaller, keeping its aspect ratio.
 	MaxPixels = svgdecode.MaxPixels
 	// MaxBitmapPixels is the most pixels of a still bitmap: a
-	// 48-megapixel photo fits. Larger ones are refused.
-	MaxBitmapPixels = 1 << 26
+	// 108-megapixel photo, 12000 by 9000 with some padding, fits.
+	// Larger ones are refused.
+	MaxBitmapPixels = 12032 * 9024
 	// Oversample is how many pixels per point Decode draws an SVG at
 	// when Options asks for no size.
 	Oversample = svgdecode.Oversample
@@ -133,6 +134,11 @@ type Frame struct {
 	// image. Delays of 10ms or less, which tools write meaning "as fast as
 	// possible", are 100ms, as browsers show them.
 	Delay time.Duration
+}
+
+// MIMETypes returns the media types of the formats Decode reads.
+func MIMETypes() []string {
+	return []string{"image/bmp", "image/gif", "image/jpeg", "image/png", "image/svg+xml", "image/webp"}
 }
 
 // Sniff tells an image's format from its first bytes; file names and MIME

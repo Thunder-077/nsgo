@@ -70,6 +70,10 @@ func (p linuxEnvProbe) ProbeEnv(_ uint32, group driver.EnvLazy, env *driver.Envi
 		env.GPU = loadGPU()
 		linuxProbed.Or(uint32(driver.EnvLazyGPU))
 	}
+	if group&driver.EnvLazyCanvasShaders != 0 {
+		env.CanvasShaders = canvasShadersAvailable()
+		linuxProbed.Or(uint32(driver.EnvLazyCanvasShaders))
+	}
 	if group&driver.EnvLazyNotifications != 0 {
 		caps := notifyCapabilities()
 		env.ScheduledNotifications = true
@@ -103,7 +107,8 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 		} else {
 			dark = settingBool(settings, "gtk-application-prefer-dark-theme")
 		}
-		reduce = !settingBool(settings, "gtk-enable-animations")
+		reduce = !settingBool(settings, "gtk-enable-animations") ||
+			reducedMotion() && settingInt(settings, "gtk-interface-reduced-motion") == motionReduce
 		dpi = settingInt(settings, "gtk-xft-dpi")
 		theme = settingString(settings, "gtk-theme-name")
 		if colorScheme() {
@@ -196,6 +201,13 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 		lazyMask |= driver.EnvLazyGPU
 	} else {
 		gpuOK = loadGPU()
+	}
+
+	var canvasShadersOK bool
+	if lazy && probed&driver.EnvLazyCanvasShaders == 0 {
+		lazyMask |= driver.EnvLazyCanvasShaders
+	} else {
+		canvasShadersOK = canvasShadersAvailable()
 	}
 
 	var notifActions, notifReply bool
@@ -300,6 +312,7 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 		DiscoverServices:   true,
 		AudioSchedule:      soundOK,
 		GPU:                gpuOK,
+		CanvasShaders:      canvasShadersOK,
 
 		AudioPlaybackControls: soundOK,
 		CanQuickLook:          w.canQuickLook(),
@@ -452,7 +465,8 @@ func firmwareModel(s string) string {
 
 // displays reads GDK's monitors in the same logical coordinate space as
 // WindowFrame. GTK exposes no primary-monitor flag, so the first monitor is
-// the primary one, matching GTK's ordering.
+// the primary one, matching GTK's ordering; Wayland names none, and lists
+// them as the compositor does.
 func displays() []driver.DisplayInfo {
 	display := gdkDisplayGetDefault()
 	if display == 0 {
@@ -726,13 +740,14 @@ func activityCallback(object, pspec, data uintptr) {
 			active := windowActive(w.win)
 			if active {
 				w.focused = true
-			} else if !windowActive(w.rootWindow()) {
-				// Another window or app took the focus: a press beyond the
-				// overlays shown past this window.
-				w.pressBeyond()
 			}
 			// Keys and mouse buttons held come up in another window once this one is no longer active: an embedded surface's is the host's.
 			rootActive := windowActive(w.rootWindow())
+			if w.wasActive && !rootActive {
+				// Another window or app took the focus: a press beyond the overlays shown past this window.
+				w.pressBeyond()
+			}
+			w.wasActive = rootActive
 			if !rootActive {
 				w.releaseKeys()
 				w.aux.Cancel()
@@ -774,7 +789,11 @@ func (w *window) updateEnvironment() {
 	}
 	redock := w.dock.Edge != driver.WindowPlaceDefault && w.visible && !slices.Equal(env.Displays, w.env.Displays)
 	selectionLookChanged := env.AccentColor != w.env.AccentColor || env.Dark != w.env.Dark
+	wasReduced := w.motionReduced()
 	w.env = env
+	if w.motionReduced() != wasReduced {
+		w.reviseKeyframes()
+	}
 	if selectionLookChanged {
 		for _, v := range w.selected {
 			if !v.deleted && v.widget != 0 {

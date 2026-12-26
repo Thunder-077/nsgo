@@ -28,7 +28,6 @@ import (
 type scrollState struct {
 	// edges are its sides' effects.
 	edges   [4]edgeView
-	handle  scrollHandleView
 	config  driver.ScrollConfig
 	content driver.Size  // unzoomed
 	at      driver.Point // last observed contentOffset
@@ -60,13 +59,6 @@ type scrollState struct {
 // carry on from: the core keeps the visible content in place as rows
 // above it change size.
 func (v *view) scrollBy(d driver.Point) {
-	if v.sc != nil && v.sc.handle.dragging {
-		if v.sc.config.Horizontal {
-			v.sc.handle.drag.Shift(d.X)
-		} else {
-			v.sc.handle.drag.Shift(d.Y)
-		}
-	}
 	o := objc.Send[apple.CGPoint](v.native, selContentOffset)
 	next := apple.CGPoint{X: o.X + float64(d.X), Y: o.Y + float64(d.Y)}
 	v.native.Send(sel("setContentOffset:"), next)
@@ -160,8 +152,8 @@ func behaviorMethods() []objc.MethodDef {
 		{Cmd: sel("scrollViewDidZoom:"), Fn: scrollDidZoom},
 		{Cmd: selRefreshed, Fn: scrollRefreshed},
 		{Cmd: selDismissKeyboard, Fn: dismissKeyboardTap},
-		{Cmd: selHandleDrag, Fn: scrollHandleAction},
 		{Cmd: selScrollPanned, Fn: scrollPanned},
+		{Cmd: sel("safeAreaInsetsDidChange"), Fn: scrollSafeAreaChanged},
 		{Cmd: sel("gestureRecognizer:shouldReceiveTouch:"), Fn: scrollTapReceives},
 	}
 }
@@ -207,13 +199,8 @@ func (v *view) configureScroll(c *driver.ScrollConfig) {
 	s.config = *c
 	b := &c.Behavior
 	n := v.native
-	if v.hasPhoneHandle() {
-		n.Send(sel("setShowsVerticalScrollIndicator:"), false)
-		n.Send(sel("setShowsHorizontalScrollIndicator:"), false)
-	} else {
-		n.Send(sel("setShowsVerticalScrollIndicator:"), !c.Horizontal && !c.HideIndicator)
-		n.Send(sel("setShowsHorizontalScrollIndicator:"), (c.Horizontal || c.Zooms()) && !c.HideIndicator)
-	}
+	n.Send(sel("setShowsVerticalScrollIndicator:"), !c.Horizontal && !c.HideIndicator)
+	n.Send(sel("setShowsHorizontalScrollIndicator:"), (c.Horizontal || c.Zooms()) && !c.HideIndicator)
 	// Native paging pages by the viewport; other snapping is decided as a
 	// drag ends.
 	n.Send(sel("setPagingEnabled:"), b.Paging && b.SnapToInterval <= 0 && len(b.SnapToOffsets) == 0)
@@ -257,7 +244,6 @@ func (v *view) configureScroll(c *driver.ScrollConfig) {
 	}
 	v.placeEdges()
 	v.pinSticky()
-	v.updateHandle()
 }
 
 // setInset sets the view's content inset to in, with the refresh room
@@ -271,11 +257,15 @@ func (v *view) setInset(in driver.Edges) {
 	}
 }
 
-// setBarInset keeps the scroll indicators within the behavior's
-// ScrollbarInset, and above the keyboard.
+// setBarInset keeps the scroll indicators clear of the system's header and
+// the keyboard, and within the behavior's ScrollbarInset past those. UIKit
+// adds the safe area to these insets by itself, whatever the content's
+// inset behavior, so only what reaches past it goes in here.
 func (v *view) setBarInset() {
 	bar := v.sc.config.Behavior.BarInset()
-	in := edgeInsets{Top: float64(bar.Top), Left: float64(bar.Left), Bottom: float64(bar.Bottom + v.sc.keyboard), Right: float64(bar.Right)}
+	safe := objc.Send[edgeInsets](v.native, sel("safeAreaInsets"))
+	in := edgeInsets{Top: indicatorInset(bar.Top, v.headerOver(), safe.Top), Left: float64(bar.Left),
+		Bottom: indicatorInset(bar.Bottom, v.sc.keyboard, safe.Bottom), Right: float64(bar.Right)}
 	v.native.Send(sel("setVerticalScrollIndicatorInsets:"), in)
 	v.native.Send(sel("setHorizontalScrollIndicatorInsets:"), in)
 }
@@ -374,7 +364,6 @@ func (v *view) setContent(size driver.Size) {
 		v.layoutZoom()
 	} else {
 		v.native.Send(selSetContentSize, apple.CGSize{Width: float64(size.Width), Height: float64(size.Height)})
-		v.updateHandle()
 	}
 	if v.showEdges() || !v.sc.config.Behavior.FadingEdge.IsNone() {
 		v.fadeContent()
@@ -727,6 +716,15 @@ func scrollRefreshed(self objc.ID, _ objc.SEL, _ objc.ID) {
 	}
 }
 
+// scrollSafeAreaChanged keeps the indicators where they were over a header
+// or the keyboard, whose insets leave out the safe area.
+func scrollSafeAreaChanged(self objc.ID, cmd objc.SEL) {
+	apple.Super(self, cmd)
+	if v := scrollView(self); v != nil && (v.sc.config.HeaderInset > 0 || v.sc.keyboard > 0) {
+		v.setBarInset()
+	}
+}
+
 func dismissKeyboardTap(self objc.ID, _ objc.SEL, _ objc.ID) {
 	if w := self.Send(sel("window")); w != 0 {
 		w.Send(sel("endEditing:"), true)
@@ -745,9 +743,6 @@ func scrollTapReceives(self objc.ID, cmd objc.SEL, r, touch objc.ID) bool {
 		return true
 	}
 	under := touch.Send(selView)
-	if v.sc.handle.holder != 0 && under == v.sc.handle.holder {
-		return false
-	}
 	switch v.sc.config.Behavior.KeyboardShouldPersistTaps {
 	case driver.KeyboardTapsAlways:
 		return false
@@ -772,7 +767,8 @@ func onInput(view, scroll objc.ID) bool {
 func handlesTouches(view, scroll objc.ID) bool {
 	for p := view; p != 0 && p != scroll; p = p.Send(selSuperview) {
 		if v := views[p]; v != nil && (v.events.Has(driver.EventPress) || v.events.Has(driver.EventLongPress) ||
-			v.events.Has(driver.EventPressDown) || v.events.Has(driver.EventPan)) {
+			v.events.Has(driver.EventPressDown) || v.events.Has(driver.EventPan) ||
+			v.viewProps().TouchResponder) {
 			return true
 		}
 	}

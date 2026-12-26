@@ -24,8 +24,6 @@ const (
 	wmTick            = 0x8000 + 7
 	animDeadlineTimer = 8
 
-	scrollDuration = 300 * time.Millisecond
-
 	allProperties = driver.TransitionDrawn
 )
 
@@ -112,6 +110,14 @@ func (w *window) setFrame(v *view, it *driver.MountItem, lb *layoutBatch) {
 	f.Origin.X += v.shift.X
 	f.Origin.Y += v.shift.Y
 	v.frame = f
+	if v.kind == driver.KindModal {
+		// It comes in on its own: laid out again meanwhile, it goes on from where its slide is.
+		if v.moving != nil {
+			w.slideModal(v)
+			v.moving.motion.Step(w.clockAt(time.Now()))
+		}
+		return
+	}
 	tr, start := it.Transition(), time.Now()
 	if lb != nil && lb.anim.Update != nil && !lb.created[v] {
 		tr, start = lb.anim.Update, lb.now
@@ -147,10 +153,52 @@ func (w *window) appear(lb *layoutBatch) {
 		return
 	}
 	for _, v := range lb.inserted {
-		if !v.deleted && v.parent != nil && !lb.created[v.parent] && !lb.matched[v] {
+		if !v.deleted && v.kind != driver.KindModal && v.parent != nil && !lb.created[v.parent] && !lb.matched[v] {
 			v.fading = &fading{phase: driver.StartLayoutPhase(*lb.anim.Create, w.clockAt(lb.now))}
 			w.animate(v)
 		}
+	}
+}
+
+// Modals come in as on the other platforms: sliding up from below the window over 300 ms or fading in over 200 ms, easing out. What slides fades under reduced motion.
+var (
+	modalSlide = driver.LayoutTransition{Curve: driver.LayoutEaseOut, Duration: 300 * time.Millisecond}
+	modalFade  = driver.LayoutTransition{Curve: driver.LayoutEaseOut, Property: driver.LayoutOpacity, Duration: 200 * time.Millisecond}
+)
+
+// present brings modal v in and reports EventModalShown once it is, at once without an entrance.
+func (w *window) present(v *view) {
+	anim := v.modal
+	if anim == driver.ModalSlide && w.motionReduced() {
+		anim = driver.ModalFade
+	}
+	now := time.Now()
+	switch anim {
+	case driver.ModalSlide:
+		v.entering = now
+		w.slideModal(v)
+	case driver.ModalFade:
+		v.entering = now
+		v.fading = &fading{phase: driver.StartLayoutPhase(modalFade, w.clockAt(now))}
+	default:
+		w.modalShown(v)
+		return
+	}
+	w.redrawView(v)
+	w.animate(v)
+}
+
+// slideModal slides modal v in to its frame since its entrance began.
+func (w *window) slideModal(v *view) {
+	from := v.frame
+	from.Origin.Y += max(v.frame.Size.Height, 1)
+	v.moving = &moving{motion: driver.StartLayoutMotion(from, v.frame, modalSlide, w.clockAt(v.entering))}
+}
+
+func (w *window) modalShown(v *view) {
+	v.entering = time.Time{}
+	if w.engine != nil {
+		w.engine.Dispatch(driver.Event{Kind: driver.EventModalShown, ID: v.id})
 	}
 }
 
@@ -294,20 +342,14 @@ func (w *window) setStyle(v *view, s *driver.ViewStyle) {
 	// The first style shows at once, unless the view was created by an
 	// earlier batch: then it changes from the default style.
 	styled := v.styled || v.born != w.batch
+	restart := false
 	if !s.Animation.Equal(v.viewStyle().Animation) || !styled {
-		v.keyframeStart = time.Now()
-		if s.Animation.Active() && !w.motionReduced() {
-			if s.Animation.Iterations <= 0 && !w.viewVisible(v.id) {
-				w.parkHiddenKeyframe(v)
-			} else {
-				delete(w.hiddenKeyframes, v)
-				w.animate(v)
-			}
-		} else {
-			delete(w.hiddenKeyframes, v)
-		}
+		v.keyframeStart, restart = time.Now(), true
 	}
 	v.style, v.styled, v.transition = s, true, nil
+	if restart {
+		w.startKeyframes(v)
+	}
 	t := s.Transition
 	if !styled || t.Duration <= 0 || w.motionReduced() {
 		return
@@ -326,6 +368,30 @@ func (w *window) setStyle(v *view, s *driver.ViewStyle) {
 	w.animate(v)
 }
 
+// startKeyframes ticks v's keyframes, or parks endless ones while v is out of view.
+func (w *window) startKeyframes(v *view) {
+	a := v.viewStyle().Animation
+	switch {
+	case !a.Active() || w.motionReduced():
+		delete(w.hiddenKeyframes, v)
+	case a.Iterations <= 0 && !w.viewVisible(v.id):
+		w.parkHiddenKeyframe(v)
+	default:
+		delete(w.hiddenKeyframes, v)
+		w.animate(v)
+	}
+}
+
+// reviseKeyframes stops or resumes the views' keyframes after reduced motion changed.
+func (w *window) reviseKeyframes() {
+	for _, v := range w.views {
+		if v != nil && !v.deleted && v.viewStyle().Animation.Active() {
+			w.startKeyframes(v)
+			w.redrawView(v)
+		}
+	}
+}
+
 // scrollAnimated scrolls v to offset over a moment, or at once when the
 // user turned animation effects off.
 func (w *window) scrollAnimated(v *view, offset driver.Point) {
@@ -335,7 +401,8 @@ func (w *window) scrollAnimated(v *view, offset driver.Point) {
 		}
 		return
 	}
-	v.scrolling = &scrollbar.OffsetAnimation{From: v.offset, To: offset, Start: time.Now()}
+	// Within the content, as an offset past it, such as an end the app does not know, would end the way there in a frame or two.
+	v.scrolling = &scrollbar.OffsetAnimation{From: v.offset, To: v.clampOffset(offset, false), Start: time.Now()}
 	w.animate(v)
 }
 
@@ -658,6 +725,9 @@ func (w *window) tick(now time.Time, frame frameTick) {
 				}
 			}
 		}
+		if !v.entering.IsZero() && v.moving == nil && v.fading == nil {
+			w.modalShown(v)
+		}
 		if t := v.transition; t != nil {
 			if t.firstFrame && now.After(t.created) {
 				t.firstFrame = false
@@ -677,15 +747,9 @@ func (w *window) tick(now time.Time, frame frameTick) {
 			}
 		}
 		if sc := v.scrolling; sc != nil && !v.deleted {
-			dur := sc.Duration
-			if dur <= 0 {
-				dur = scrollDuration
-			}
-			x := min(float64(now.Sub(sc.Start))/float64(dur), 1)
-			e := driver.Points(driver.EaseInOut.At(x))
-			at := driver.Point{X: sc.From.X + (sc.To.X-sc.From.X)*e, Y: sc.From.Y + (sc.To.Y-sc.From.Y)*e}
+			at, done := sc.At(now)
 			w.scrollTo(v, at)
-			if x >= 1 {
+			if done {
 				v.scrolling = nil
 				if sc.Momentum {
 					w.scrollEvent(v, driver.EventMomentumEnd)
@@ -694,7 +758,7 @@ func (w *window) tick(now time.Time, frame frameTick) {
 			}
 		}
 		if sc := v.wheeling; sc != nil && !v.deleted {
-			at, done := scrollbar.WheelOffset(sc, now)
+			at, done := sc.At(now)
 			if v.scrollConfig().Behavior.NoScroll {
 				w.interruptScroll(v)
 			} else {

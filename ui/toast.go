@@ -157,6 +157,14 @@ func (t *Toaster) Dismiss(id string) {
 	}
 }
 
+// pressed closes c, whose action or surface was pressed, unless the callback showed another toast under its ID.
+func (t *Toaster) pressed(c ToastContent) {
+	if now, ok := t.manager.Get(c.ID); ok && now.shown != c.shown {
+		return
+	}
+	t.Dismiss(c.ID)
+}
+
 // DismissAll closes every toast.
 func (t *Toaster) DismissAll() {
 	t.manager.Limit = t.limit()
@@ -347,7 +355,7 @@ func (ts Toasts) Render(cx *core.Scope) core.Node {
 	if motion.ExpandedGap == 0 {
 		motion.ExpandedGap = 8
 	}
-	return core.Overlay{PointerEvents: core.PointerEventsBoxNone, Style: place,
+	return core.Overlay{Topmost: true, PointerEvents: core.PointerEventsBoxNone, Style: place,
 		Children: []core.Node{toast.Stack[toastEntry, string]{TestID: ts.TestID, Placement: anchor, Reverse: ts.Reverse,
 			NoCloseOnEscape: ts.NoCloseOnEscape,
 			Motion:          motion,
@@ -436,7 +444,7 @@ func (ts Toasts) item(cx *core.Scope, e func() toastEntry) core.Node {
 			if c.OnAction != nil {
 				c.OnAction()
 			}
-			t.Dismiss(id)
+			t.pressed(c)
 		}}
 	})
 	// body wraps the action onto a line of its own, at the trailing edge, when it does not fit beside the text's share, so that a long label never squeezes the title to a word per line.
@@ -475,7 +483,7 @@ func (ts Toasts) item(cx *core.Scope, e func() toastEntry) core.Node {
 			if c.OnPress != nil {
 				c.OnPress()
 			}
-			t.Dismiss(id)
+			t.pressed(c)
 		}
 	}
 	var starting core.Style

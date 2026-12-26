@@ -82,16 +82,17 @@ type ViewProps struct {
 	// keeps ViewProps comparable. Read it with ActionList.
 	Actions *[]core.AccessibilityAction
 	TestID  string
-	// WindowDrag, PanActivation and selections are decided on the main
-	// thread.
-	WindowDrag    core.WindowDrag
-	PanActivation core.PanActivation
+	// WindowDrag, PanActivation, WheelActivation and selections are decided
+	// on the main thread.
+	WindowDrag      core.WindowDrag
+	PanActivation   core.PanActivation
+	WheelActivation core.WheelActivation
 	// PanScrollHandoff: the view's pan shares a drag with the scroll view
 	// inside it where the drag starts, on iOS and Android (core.View.PanScrollHandoff).
 	PanScrollHandoff bool
-	// WheelNotchesOnly: OnWheel takes only a mouse wheel's notches
-	// (core.View.WheelNotchesOnly).
-	WheelNotchesOnly bool
+	// TouchPassive: the view only watches the touches it hears
+	// (core.View.TouchPassive, or a tooltip alone).
+	TouchPassive bool
 	// SelectionArea is a view's, Selectable, ContinuesText and SelectionColor a text's.
 	SelectionArea    bool
 	Selectable       core.Selectable
@@ -226,8 +227,9 @@ func viewProps(p driver.ViewProps) ViewProps {
 		TestID:           p.TestID,
 		WindowDrag:       p.WindowDrag,
 		PanActivation:    p.PanActivation,
+		WheelActivation:  p.WheelActivation,
 		PanScrollHandoff: p.PanScrollHandoff,
-		WheelNotchesOnly: p.WheelNotchesOnly,
+		TouchPassive:     p.TouchPassive,
 		SelectionArea:    p.SelectionArea,
 		Selectable:       p.Selectable,
 		ContinuesText:    p.ContinuesText,
@@ -288,8 +290,9 @@ func (p ViewProps) driverProps() driver.ViewProps {
 		TestID:           p.TestID,
 		WindowDrag:       p.WindowDrag,
 		PanActivation:    p.PanActivation,
+		WheelActivation:  p.WheelActivation,
 		PanScrollHandoff: p.PanScrollHandoff,
-		WheelNotchesOnly: p.WheelNotchesOnly,
+		TouchPassive:     p.TouchPassive,
 		SelectionArea:    p.SelectionArea,
 		Selectable:       p.Selectable,
 		ContinuesText:    p.ContinuesText,

@@ -630,6 +630,8 @@ type MenuItem struct {
 	Subtitle string
 	// Icon is an optional icon shown beside the item in native menus on macOS, Windows and Linux.
 	Icon MenuIcon
+	// Symbol is an optional SF Symbol name shown beside the item in macOS menus and iOS view menus; ignored elsewhere. Takes the place of Icon when both are set; an unknown name falls back to Icon on macOS.
+	Symbol string
 	// Shortcut is in OnKey's form, such as "mod+n".
 	Shortcut  string
 	Role      MenuRole
@@ -732,7 +734,7 @@ func sameMenu(a, b []driver.MenuEntry) bool {
 	}
 	for i := range a {
 		x, y := &a[i], &b[i]
-		if (x.ID == 0) != (y.ID == 0) || x.Label != y.Label || x.Subtitle != y.Subtitle || x.Shortcut != y.Shortcut || x.Role != y.Role ||
+		if (x.ID == 0) != (y.ID == 0) || x.Label != y.Label || x.Subtitle != y.Subtitle || x.Symbol != y.Symbol || x.Shortcut != y.Shortcut || x.Role != y.Role ||
 			x.Disabled != y.Disabled || x.Checkable != y.Checkable || x.Checked != y.Checked || x.Radio != y.Radio ||
 			x.Separator != y.Separator || x.NotInText != y.NotInText || !x.Icon.Equal(y.Icon) || !sameMenu(x.Items, y.Items) {
 			return false
@@ -961,12 +963,27 @@ func (t *Tree) bindViewMenu(cx *Scope, n *node, menu func() []MenuItem) {
 	cx.Cleanup(forget)
 }
 
+// takeViewMenu has n's menu sent to the view it takes from o, whose menu there names items that went with o, or that menu taken away when n has none.
+func takeViewMenu(o, n *node) {
+	had := o.viewMenu != nil && (o.viewMenu.dirty || len(o.viewMenu.entries) > 0)
+	if n.viewMenu == nil {
+		if !had {
+			return
+		}
+		n.ownExtra().viewMenu = &viewMenu{}
+	}
+	n.viewMenu.dirty = had || len(n.viewMenu.entries) > 0
+}
+
 // viewMenuEntries is menuEntries for a view's menu, which shows no icons or shortcuts: leaving them out keeps the desktops' menu icons out of apps that never show a menu.
 func (t *Tree) viewMenuEntries(items []MenuItem, owner *Scope, actions map[uint32]menuAction) []driver.MenuEntry {
 	out := make([]driver.MenuEntry, 0, len(items))
 	for _, it := range items {
 		e := driver.MenuEntry{Label: it.Label, Role: it.Role, Disabled: it.Disabled,
 			Checkable: it.Checkable || it.Checked || it.Radio, Checked: it.Checked, Radio: it.Radio, Separator: it.Separator}
+		if !it.Separator {
+			e.Symbol = it.Symbol
+		}
 		if len(it.Items) == 0 && !it.Separator && !it.Role.HoldsMenu() {
 			e.Subtitle = it.Subtitle
 		}
@@ -999,6 +1016,9 @@ func (t *Tree) menuEntries(items []MenuItem, owner *Scope, actions map[uint32]me
 		}
 		e := driver.MenuEntry{Label: it.Label, Icon: icon, Shortcut: it.Shortcut, Role: it.Role, Disabled: it.Disabled,
 			Checkable: it.Checkable || it.Checked || it.Radio, Checked: it.Checked, Radio: it.Radio, Separator: it.Separator}
+		if !it.Separator {
+			e.Symbol = it.Symbol
+		}
 		if len(it.Items) == 0 && !it.Separator && !it.Role.HoldsMenu() {
 			e.Subtitle = it.Subtitle
 		}

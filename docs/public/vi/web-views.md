@@ -24,9 +24,11 @@ tvOS và mini program không có web view: ở đó `cx.Env().HasWebView()` là 
 ### Quyền và giới hạn
 
 - **Camera và micro**: đặt `Media` thành `core.WebCamera`, `core.WebMicrophone` hoặc cả hai, và khai báo quyền trong `nsgo.yaml` ([quyền](permissions.md)). Trên web chỉ trang của trang web khác mới ghi được, không phải HTML, vốn tải mà không có nguồn gốc.
+- **Khóa con trỏ**: trên macOS, Windows, Linux và web, trang có thể khóa con trỏ sau một lần nhấp như trong trình duyệt, cho trò chơi hoặc trình xem 3D, và Escape sẽ nhả ra. Bản dựng Mac App Store (`nsgo build -channel store`) và iOS từ chối: WebKit chỉ cho phép qua API riêng tư, thứ App Review có thể bác bỏ. Chế độ xem web của Android cũng từ chối.
 - **Trang được tải gì**: `Subresources` hạn chế script, ảnh và yêu cầu, như `&core.WebSubresources{Schemes: []string{"data"}}` cho HTML không do bạn viết.
 - **Trang được đi đâu**: `AllowNavigation` giới hạn một view trong các host như `[]string{"example.com", "*.example.com"}`: nguồn của nó, `Ref.Load` và các trang nó điều hướng tới ở cấp cao nhất. Trong một phạm vi có `Access`, nó thu hẹp các host mà phạm vi cấp và không bao giờ nới rộng; danh sách rỗng từ chối mọi trang web. HTML mất URL gốc mà danh sách bỏ ra, và ở nơi `WebViewCapabilities().FilterNavigation` là false (web), nguồn URL thất bại an toàn với `core.ErrWebRestrictionUnsupported` trừ khi danh sách là `"*"`.
 - **Popup**: `OnOpenWindow` nhận yêu cầu mở cửa sổ mới; tự mở URL hoặc bỏ qua.
+- **Toàn màn hình**: trang, hoặc khung có `allow="fullscreen"`, có thể hiển thị một phần tử toàn màn hình như trong trình duyệt, và `OnFullScreenChange` báo cho ứng dụng khi bắt đầu và kết thúc. macOS và iOS hiển thị phần tử trong một cửa sổ riêng. Trên Windows và Linux, cửa sổ của ứng dụng chuyển sang toàn màn hình nhưng phần tử chỉ lấp đầy view, nên hãy để view lấp đầy cửa sổ cho đến khi kết thúc. Android từ chối ([#5707](https://github.com/nsgo-dev/nsgo/issues/5707)).
 - **Tải xuống**: `OnDownload` lưu tệp vào thư mục dữ liệu của ứng dụng; thiếu nó, việc tải xuống bị hủy.
 - **Âm thanh**: `Muted` tắt tiếng trang.
 - **Bố cục điện thoại**: `Mobile` hiển thị trang như trên điện thoại, trên máy tính.

@@ -18,9 +18,8 @@
 // layers, and shapes and text are antialiased by Direct2D. Style
 // transitions, animated values, layout animations and animated images
 // tick on one frame clock, a timer that runs only while something
-// animates (animate.go). Image blur and modal animations are not drawn,
-// and there is no accessibility yet, which needs UI Automation
-// providers.
+// animates (animate.go). UI Automation providers expose the views to
+// assistive technology (uia.go).
 package windows
 
 import (
@@ -270,6 +269,9 @@ type view struct {
 	overflow  driver.Bounds // where its children reach outside it (ItemOverflow)
 	deleted   bool
 	presented bool
+	// modal is how a modal comes in, and entering when its entrance began, zero once it is in.
+	modal    driver.ModalAnimation
+	entering time.Time
 	// transformedKids is ItemOverflow's Transformed: a child may be drawn transformed, outside overflow.
 	transformedKids bool
 
@@ -453,6 +455,10 @@ type window struct {
 	devFrame     devWindowFrame
 	devGeometry  driver.GeometryObserver
 	wheelLatch   wheelLatch // the answer a precision touchpad's scroll follows
+	// wheeled is the scroll view a wheel's last turn moved, wheelLast when it came and wheelTilt whether it tilted (wheelLatched).
+	wheeled   *view
+	wheelLast time.Time
+	wheelTilt bool
 
 	powerNotification         uintptr
 	batteryNotification       uintptr
@@ -491,6 +497,7 @@ type window struct {
 	blurTray     uint32
 	anchorBounds driver.Bounds
 	placement    driver.WindowPlacement
+	floating     bool
 	panelFramed  bool
 	align        driver.WindowAlign
 	// level is where the window stacks among the others (setLevel). A panel
@@ -616,6 +623,7 @@ type window struct {
 	appearance, host driver.Appearance
 	keys             []driver.KeyBinding // the keyboard shortcuts
 	keyMatcher       driver.KeyMatcher
+	keyNaming        driver.KeyLayout
 	hotKeys          map[uint32]struct{} // the registered global shortcuts
 	animating        []*view
 	hiddenKeyframes  map[*view]bool
@@ -672,6 +680,7 @@ type window struct {
 	drop           *dropTarget
 	drops          map[*view]bool
 	valueDrops     map[*view]bool
+	textDrops      map[*view]bool // the text fields, which take dropped text
 	pendingDrags   []*winDragSession
 	oleInitialized bool
 	sharing        *shareState
@@ -734,15 +743,17 @@ type window struct {
 	testPanelPointer    point
 	testPanelPointerSet bool
 
-	// The field with the keyboard focus, the one a modal took it from,
-	// the one a press is selecting in, and whether the window lacks the
-	// keyboard. blinking is set while the caret's timer runs; surrogate
-	// holds the first half of a character typed in two WM_CHARs.
-	focus, restore, selecting    *textInput
-	reTimers                     map[uintptr]richEditTimerEntry
-	nextReTimer                  uintptr
-	imeState                     imeContextTracker
-	controlFocus, restoreControl *view
+	// The field with the keyboard focus, the one a press is selecting in,
+	// and whether the window lacks the keyboard. blinking is set while the
+	// caret's timer runs; surrogate holds the first half of a character
+	// typed in two WM_CHARs.
+	focus, selecting *textInput
+	reTimers         map[uintptr]richEditTimerEntry
+	nextReTimer      uintptr
+	imeState         imeContextTracker
+	controlFocus     *view
+	// covered are the fields and stops modals covered while they had the keyboard focus, oldest first (focus.go).
+	covered []*view
 	// nativeFocus is the native view whose component was asked to take the focus, focusDir the direction Tab moves the focus to a view in now, and adoptingFocus set while a component's window took it by itself (nativefocus.go).
 	nativeFocus   *view
 	focusDir      driver.NativeFocusDirection
@@ -757,10 +768,10 @@ type window struct {
 	// blockNative is the touch responder keeping scroll views and enclosing
 	// pans from the touches (ItemBlockNative).
 	blockNative driver.NodeID
-	// releasingPanCapture suppresses WM_CAPTURECHANGED cleanup while pan
-	// teardown releases the capture panDown acquired, so an active touch
-	// responder or press is not cancelled when an enclosing pan yields.
-	releasingPanCapture bool
+	// droppingCapture suppresses WM_CAPTURECHANGED cleanup while the window
+	// itself lets the mouse go (dropCapture), so an active touch responder
+	// or press is not cancelled.
+	droppingCapture bool
 	// treeOrders are the children's ids in the tree's order of the views whose children a ZIndex stacks in another (driver.ItemTreeOrder), kept off view, which most never need.
 	treeOrders map[*view][]driver.NodeID
 	// uia are the UI Automation elements made for the views (uia.go).
@@ -1372,6 +1383,7 @@ func (w *window) openSurface(cfg driver.SurfaceConfig) {
 	}
 	child.opts, child.hostWindow, child.kind, child.hideOnBlur, child.noActivate = opts, w, cfg.Kind, cfg.HideOnBlur, cfg.NoActivate
 	child.dock = cfg.Dock
+	child.floating = cfg.Floating && cfg.Dock.Edge == driver.WindowPlaceDefault
 	child.visible = !opts.Hidden
 	child.trayID = cfg.Tray
 	child.chrome.constraints = opts.Constraints
@@ -1838,7 +1850,7 @@ func (w *window) apply(b *driver.MountBatch) {
 		}
 	}()
 	w.batch++
-	var rescroll, loads, gpuConfigured, gpuResized, activeChanged []*view
+	var rescroll, loads, gpuConfigured, gpuResized, activeChanged, modals []*view
 	var batchAnnounced map[string]bool
 	structure := false  // views came or went, for UI Automation
 	recursor := false   // a text's span cursors changed
@@ -1908,7 +1920,7 @@ func (w *window) apply(b *driver.MountBatch) {
 			w.setBlockNative(it.ID)
 			continue
 		case driver.ItemSetClipboard:
-			err := w.writeClipboardText(it.Value, it.On)
+			err := w.writeClipboardText(it.Value, it.HTML(), it.On)
 			if it.Count != 0 {
 				w.engine.Dispatch(driver.Event{Kind: driver.EventClipboard, Count: it.Count, Data: driver.ClipboardResult{Err: err}})
 			}
@@ -2038,7 +2050,7 @@ func (w *window) apply(b *driver.MountBatch) {
 				fn(w, it)
 			}
 			continue
-		case driver.ItemPickImages, driver.ItemPickFiles, driver.ItemPickDirectories,
+		case driver.ItemPickImages, driver.ItemPickMedia, driver.ItemPickFiles, driver.ItemPickDirectories,
 			driver.ItemOpenDirectory, driver.ItemPickScreenColor, driver.ItemOpenFile,
 			driver.ItemRevealFile, driver.ItemTrashFile, driver.ItemShare, driver.ItemSaveFile:
 			if fn, ok := winFilePickers.Get(); ok {
@@ -2266,9 +2278,7 @@ func (w *window) apply(b *driver.MountBatch) {
 				v.parent = p
 				if v.kind == driver.KindModal && !v.presented {
 					v.presented = true
-					if w.engine != nil {
-						w.engine.Dispatch(driver.Event{Kind: driver.EventModalShown, ID: v.id})
-					}
+					modals = append(modals, v)
 				}
 				if lb != nil && lb.created[v] {
 					lb.inserted = append(lb.inserted, v)
@@ -2432,7 +2442,7 @@ func (w *window) apply(b *driver.MountBatch) {
 				loads = append(loads, v)
 			}
 		case driver.ItemModal:
-			// A modal is a view; it appears without animation.
+			v.modal = it.Modal().Animation
 		case driver.ItemCanvas:
 			held := w.uiaHeld(v)
 			prevNodes := v.canvasNodes()
@@ -2528,6 +2538,11 @@ func (w *window) apply(b *driver.MountBatch) {
 	w.root = b.Root
 	w.uiaMounting = false
 	w.appear(lb)
+	for _, v := range modals {
+		if !v.deleted {
+			w.present(v)
+		}
+	}
 	w.animator.InvalidateVisibility()
 	if wasSuppressed && w.animatorWantsFrames() {
 		if !preStepped {
@@ -2542,13 +2557,17 @@ func (w *window) apply(b *driver.MountBatch) {
 	w.updateDrop()
 	for _, v := range rescroll {
 		// Late commits retain the refresh room even after its animation ends.
-		if !v.deleted {
+		switch m := v.glide; {
+		case v.deleted || scrollbar.Unlaid(v.frame.Size):
+			// A view hidden with its ancestor keeps its offset, a glide or a finger on it included.
+		case m != nil:
+			// A glide stops or bounces at the content's new edges.
+			m.Fit(v.touchView(), time.Now())
+		case w.touching.holds(v):
+			// The finger has it, maybe past an edge, which it goes back to once let go.
+		default:
 			if to := v.clampOffset(v.offset, v.refreshing); to != v.offset {
 				w.moveOffset(v, to)
-			}
-			// A glide stops or bounces at the content's new edges.
-			if m := v.glide; m != nil {
-				m.Fit(v.scrollConfig(), v.frame.Size, v.size, v.refreshing, time.Now())
 			}
 		}
 	}
@@ -2565,6 +2584,7 @@ func (w *window) apply(b *driver.MountBatch) {
 	if g := gpus.Load(); g != nil && len(gpuConfigured)+len(gpuResized) > 0 {
 		g.sync(w, gpuConfigured, gpuResized)
 	}
+	w.coverFocus()
 	// Focus once the batch placed the fields.
 	for _, f := range focus {
 		switch {
@@ -2578,7 +2598,6 @@ func (w *window) apply(b *driver.MountBatch) {
 		}
 	}
 	w.checkFocus()
-	w.checkControlFocus()
 	w.followCaretIME()
 	// Views that moved, appeared or went under a still pointer.
 	if !w.panelStepping {
@@ -2648,6 +2667,10 @@ func (w *window) create(id driver.NodeID, kind driver.ViewKind) {
 	v := &view{window: w, id: id, kind: kind, style: &driver.DefaultViewStyle, props: &driver.ZeroViewProps, born: w.batch}
 	if kind == driver.KindInput {
 		v.field = newTextInput(w, v)
+		if w.textDrops == nil {
+			w.textDrops = map[*view]bool{}
+		}
+		w.textDrops[v] = true
 	}
 	w.views[id] = v
 }
@@ -2702,6 +2725,7 @@ func (w *window) destroy(v *view) {
 	v.boxShadows, v.shadowsUsed = nil, nil
 	v.drawing.Release()
 	v.retired, v.moving, v.fading, v.drawing = false, nil, nil, nil
+	v.entering = time.Time{}
 	v.source.reset(driver.ImageSource{})
 	v.placeholder.reset(driver.ImageSource{})
 	v.deleted = true
@@ -2838,23 +2862,34 @@ func (w *window) wheelTaken(p driver.Point, delta int16, tilt bool, wParam uintp
 			Page: p, Delta: evDelta, Modifiers: mods, Precise: precise})
 		return true
 	}
+	if wParam&mkControl == 0 && w.wheelLatched(scrollsAt(root, p, nil), tilt, time.Now()) != nil {
+		return false // a scroll already going stays on its scroll view
+	}
 	var taker *view
+	undecided := false
 	for _, v := range under {
+		if !v.viewProps().WheelActivation.Matches(precise, float64(evDelta.X), float64(evDelta.Y)) {
+			if precise && evDelta == (driver.Point{}) {
+				undecided = true
+				break
+			}
+			continue
+		}
 		ev := driver.Event{Kind: driver.EventWheel, Phase: driver.GestureChanged, Point: v.surfacePoint(p),
 			Page: p, Delta: evDelta, Modifiers: mods, Precise: precise}
 		if w.wheelAnswer(v, ev) {
-			taker = v
+			taker, w.wheeled = v, nil
 			break
 		}
 	}
-	if precise {
+	if precise && !undecided {
 		*l = wheelLatch{under: first, v: taker, at: time.Now(), asked: true}
 	}
 	return taker != nil
 }
 
 // wheelLatchGap is how long a precision touchpad's turns, which Windows sends with no phases, may pause and still be one scroll, as the web's wheelLockGap.
-const wheelLatchGap = 200 * time.Millisecond
+const wheelLatchGap = scrollbar.WheelLatchGap
 
 // wheelLatch is the answer a precision touchpad's scroll follows: its first turn asks the views with OnWheel, and the rest of it and its momentum, which come while the pointer stays over the same view, go to the view that took that turn unasked, or to the scroll views around when none did, as native scroll views latch a gesture; so they are not waited on and the engine adds them up.
 type wheelLatch struct {
@@ -2868,13 +2903,18 @@ type wheelLatch struct {
 // in the wheel's direction. A wheel goes to the views along its axis, as
 // a browser's does, so a vertical wheel scrolls the page around a
 // horizontal row; horizontal views take a vertical wheel only where none
-// under it is vertical. Tilting scrolls horizontal views only.
+// under it is vertical. Tilting scrolls horizontal views only. Turns that
+// keep coming stay on the view they began on (wheelLatched).
 func (w *window) wheel(at driver.Point, notches driver.Points, tilt bool) {
 	root := w.view(w.root)
 	if root == nil || notches == 0 {
 		return
 	}
-	if !tilt {
+	under := scrollsAt(root, at, nil)
+	now := time.Now()
+	if v := w.wheelLatched(under, tilt, now); v != nil {
+		under, w.wheelLast = []*view{v}, now
+	} else if w.wheeled = nil; !tilt {
 		under, _ := viewsAt(root, at, func(v *view) bool {
 			return v.kind == driver.KindScroll || v.field != nil && v.field.multiline()
 		}, nil)
@@ -2885,11 +2925,11 @@ func (w *window) wheel(at driver.Point, notches driver.Points, tilt bool) {
 		}
 	}
 	smooth := notches == driver.Points(math.Trunc(float64(notches))) && !w.motionReduced()
-	under := scrollsAt(root, at, nil)
 	if !smooth {
 		v, to := wheelTurn(under, notches, tilt)
 		w.stopWheelScrolls(under, v)
 		if v != nil {
+			w.wheeled, w.wheelLast, w.wheelTilt = v, now, tilt
 			w.applyWheelScroll(v, to)
 		}
 		return
@@ -2917,12 +2957,22 @@ func (w *window) wheel(at driver.Point, notches driver.Points, tilt bool) {
 	if v == nil {
 		return
 	}
+	w.wheeled, w.wheelLast, w.wheelTilt = v, now, tilt
 	w.interruptScrollAnimation(v)
 	v.wheeling = &scrollbar.OffsetAnimation{From: v.offset, To: to, Start: time.Now()}
 	w.showBar(v)
 	from := candidates[i].offset
 	w.wheelTurned(v, to.X-from.X+to.Y-from.Y)
 	w.animate(v)
+}
+
+// wheelLatched is the scroll view a wheel's turn at now stays on, or nil when
+// it finds its view anew among under (scrollbar.WheelLatched).
+func (w *window) wheelLatched(under []*view, tilt bool, now time.Time) *view {
+	if v := w.wheeled; v != nil && w.wheelTilt == tilt && scrollbar.WheelLatched(v, w.wheelLast, under, now) {
+		return v
+	}
+	return nil
 }
 
 func (w *window) applyWheelScroll(v *view, to driver.Point) {
@@ -2975,6 +3025,8 @@ type preciseScroll struct {
 	scroll   *view // latched native scroll view
 	fallback bool  // lone horizontal scroll view took a vertical delta
 	web      bool  // scrollable WebView2 under the pointer took the gesture
+	// undecided is a gesture over a view whose WheelActivation tells by the way it moves: its first move asks.
+	undecided bool
 }
 
 // beginPreciseScroll starts a precise touchpad-style scroll gesture at at. An OnWheel view under at (not covered by a scroll view or scrollable WebView) that takes its GestureBegan, with Precise set, claims the gesture.
@@ -2990,13 +3042,27 @@ func (w *window) beginPreciseScroll(at driver.Point) preciseScroll {
 		return preciseScroll{}
 	}
 	// The gesture's first event asks: the view that takes it keeps the rest, and one that declines leaves it to those around it.
-	for _, v := range wheelTargets(root, at, true) {
-		if w.wheelAnswer(v, preciseWheelEvent(v.id, driver.GestureBegan, v.surfacePoint(at), at, driver.Point{}, modifiers())) {
-			return preciseScroll{wheel: v}
-		}
+	targets := wheelTargets(root, at, true)
+	if slices.ContainsFunc(targets, func(v *view) bool { return v.viewProps().WheelActivation.MinHorizontalRatio > 0 }) {
+		w.stopWheelScrolls(scrollsAt(root, at, nil), nil)
+		return preciseScroll{undecided: true}
+	}
+	if v := w.askPreciseScroll(targets, at, driver.Point{}); v != nil {
+		return preciseScroll{wheel: v}
 	}
 	w.stopWheelScrolls(scrollsAt(root, at, nil), nil)
 	return preciseScroll{}
+}
+
+// askPreciseScroll asks the targets a gesture moving by delta matches, innermost first, and returns the one that takes its GestureBegan, nil when none does.
+func (w *window) askPreciseScroll(targets []*view, at, delta driver.Point) *view {
+	for _, v := range targets {
+		if v.viewProps().WheelActivation.Matches(true, float64(delta.X), float64(delta.Y)) &&
+			w.wheelAnswer(v, preciseWheelEvent(v.id, driver.GestureBegan, v.surfacePoint(at), at, driver.Point{}, modifiers())) {
+			return v
+		}
+	}
+	return nil
 }
 
 // stepPreciseScroll delivers one precise scroll step of offset delta (positive right and down) at at to the latched target of g.
@@ -3010,6 +3076,12 @@ func (w *window) stepPreciseScroll(g *preciseScroll, at, delta driver.Point) {
 			w.hostedWheel(px, py, wheelPointsToUnits(delta.X), true)
 		}
 		return
+	}
+	if g.undecided && (delta.X != 0 || delta.Y != 0) {
+		g.undecided = false
+		if root := w.view(w.root); root != nil {
+			g.wheel = w.askPreciseScroll(wheelTargets(root, at, true), at, delta)
+		}
 	}
 	if g.wheel != nil {
 		if !g.wheel.deleted && w.view(g.wheel.id) == g.wheel {
@@ -3064,6 +3136,7 @@ func (w *window) endPreciseScroll(g *preciseScroll, at driver.Point) {
 	g.scroll = nil
 	g.fallback = false
 	g.web = false
+	g.undecided = false
 }
 
 // barDrag is the pointer dragging a scroll bar: origin is the scroll
@@ -3134,8 +3207,8 @@ func (w *window) pressBar(at driver.Point) bool {
 		return false
 	}
 	v, local := barAt(root, at)
-	if v == nil {
-		return false
+	if v == nil || v.barAlpha <= 0 {
+		return false // a faded bar leaves the press to the content, as macOS's does
 	}
 	if in := v.field; in != nil {
 		box := in.paddingBox()
@@ -3364,12 +3437,17 @@ func (w *window) edgeColor() driver.Color {
 	return c
 }
 
-// pressOutside reports a press at x, y in the client area to each shown view that asks for presses outside it and does not contain the point. It does not take the press: on desktops a press outside goes on to what is under the pointer.
+// pressOutside reports a press at x, y in the client area to each shown view that asks for presses outside it and holds neither the point nor the view there, which may reach past its frame. It does not take the press: on desktops a press outside goes on to what is under the pointer.
 func (w *window) pressOutside(x, y int32) {
 	at := w.point(x, y)
+	var under *view
+	picked := false
 	for _, v := range w.views {
 		if v == nil || v.deleted || !v.events.Has(driver.EventPressOutside) {
 			continue
+		}
+		if root := w.view(w.root); root != nil && !picked {
+			picked, under = true, hit(root, at, func(*view) bool { return true })
 		}
 		hidden := false
 		for p := v; p != nil; p = p.parent {
@@ -3381,10 +3459,20 @@ func (w *window) pressOutside(x, y int32) {
 		if hidden {
 			continue
 		}
-		if _, shown := w.surfaceBounds(v); shown && !(driver.Bounds{Size: v.frame.Size}).Contains(v.surfacePoint(at)) {
+		if _, shown := w.surfaceBounds(v); shown && !(driver.Bounds{Size: v.frame.Size}).Contains(v.surfacePoint(at)) && !descendant(under, v) {
 			w.engine.Dispatch(driver.Event{Kind: driver.EventPressOutside, ID: v.id, Point: at})
 		}
 	}
+}
+
+// descendant reports whether v is the ancestor itself or lies below it.
+func descendant(v, ancestor *view) bool {
+	for ; v != nil; v = v.parent {
+		if v == ancestor {
+			return true
+		}
+	}
+	return false
 }
 
 // surfaceBounds returns v's frame in the surface, through its ancestors'
@@ -3470,9 +3558,13 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	}
 	w.reportModality(message, wParam, lParam)
-	w.popupMessage(message)
+	w.popupMessage(message, lParam)
 	if message == wmMouseActivate && w.kind == driver.SurfacePanel && w.noActivate {
 		return maNoActivate
+	}
+	switch message {
+	case wmLButtonUp, wmRButtonUp, wmMButtonUp, wmXButtonUp:
+		defer w.releaseButtons(wParam)
 	}
 	switch message {
 	case wmMouseMove, wmLButtonDown, wmLButtonDblClk, wmLButtonUp, wmRButtonDown, wmRButtonUp,
@@ -3583,6 +3675,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		}
 	case wmPointerCaptureChanged:
 		w.touchFinger(message, wParam, lParam)
+		w.touchLost(uint32(wParam & 0xffff))
 	case wmMouseLeave:
 		if w.overPopup() {
 			// Gone to a popup of its overlays, whose moves are the window's.
@@ -3709,6 +3802,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		}
 		w.updateEnvironment()
 	case wmDisplayChange:
+		w.displayChanged()
 		resetDisplayModes()
 		invalidateRenderingParams()
 		for _, other := range windows {
@@ -3717,14 +3811,16 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			}
 		}
 	case wmDPIChanged:
-		// Under per-monitor awareness Windows leaves the window its pixels: it takes the rect Windows suggests for the new DPI, unless the move is one of the window's own (setWindowPosAt), which chose its pixels already. Either way the engine then lays out the client area in the new points, whether or not a WM_SIZE came before this.
+		// Under per-monitor awareness Windows leaves the window its pixels: it takes the rect Windows suggests for the new DPI, unless the move is one of the window's own (setWindowPosAt), which chose its pixels already, or the window is full screen and covers its monitor. Either way the engine then lays out the client area in the new points, whether or not a WM_SIZE came before this.
 		if dpi := uint32(wParam & 0xffff); dpi != 0 {
 			w.scale = float64(dpi) / 96
 			if g := gpus.Load(); g != nil {
 				g.resize(w)
 			}
 		}
-		if !w.placing && lParam != 0 {
+		if !w.placing && w.chrome.fullScreen {
+			w.displayChanged()
+		} else if !w.placing && lParam != 0 {
 			r := *(**rect)(unsafe.Pointer(&lParam)) // the message's, valid while it is handled
 			setWindowPos.Call(hwnd, 0, uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), swpNoZOrder|swpNoActivate)
 		}
@@ -3814,6 +3910,9 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		if w.embedded {
 			w.syncEmbeddedRoot()
 		}
+		if wParam != sizeMinimized && w.chrome.fullScreenStale {
+			w.post(w.displayChanged)
+		}
 		if wParam != sizeMinimized {
 			width, height := int32(lParam&0xffff), int32(lParam>>16&0xffff)
 			size := w.point(width, height)
@@ -3838,6 +3937,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmLButtonDown, wmRButtonDown:
 		w.held = wParam & 0xffff
+		defer w.captureButtons()
 		if w.embedded {
 			// A child window takes the keyboard when pressed.
 			if f, _, _ := getFocus.Call(); f != hwnd {
@@ -3853,7 +3953,9 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		}
 		if message == wmLButtonDown {
 			w.pressFrom = nil
-			if w.pressBar(at) {
+			// A finger scrolls the content instead.
+			if !touchMouse() && w.pressBar(at) {
+				w.pressOutside(int32(x), int32(y))
 				return 0
 			}
 		}
@@ -3867,13 +3969,13 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			if !touchMouse() {
 				w.mouseButtonDown(driver.MouseButtonLeft, at, uint32(clicks))
 			}
-			w.down = driver.Event{Modifiers: modifiers(), Count: uint32(clicks)}
+			w.down = driver.Event{Modifiers: modifiers(), Count: uint32(clicks), Pointer: mousePointerKind()}
 			if w.fieldDown(at, clicks, wParam&mkShift != 0) {
 				w.clearSelection()
 				return 0
 			}
-			if took, onLink := w.selectPress(at, clicks, wParam&mkShift != 0); took || onLink {
-				if onLink {
+			if took, onPress := w.selectPress(at, clicks, wParam&mkShift != 0); took || onPress {
+				if onPress {
 					w.pressDown(at)
 					w.pressFrom = w.pressTarget(at)
 				}
@@ -3889,11 +3991,13 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		at := w.point(int32(x), int32(y))
 		w.mouseButtonUp(driver.MouseButtonRight, at)
 		w.releaseAux(driver.MouseButtonRight, at)
+		w.releaseButtons(wParam) // before the context menu DefWindowProc asks for
 	case wmMButtonDown, wmMButtonUp:
 		w.held = wParam & 0xffff
 		x, y := int16(lParam&0xffff), int16(lParam>>16&0xffff)
 		at := w.point(int32(x), int32(y))
 		if message == wmMButtonDown {
+			defer w.captureButtons()
 			w.pressAux(driver.MouseButtonMiddle, at)
 			w.mouseButtonDown(driver.MouseButtonMiddle, at, w.countButtonClicks(driver.MouseButtonMiddle, lParam))
 		} else {
@@ -3912,6 +4016,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			btn = driver.MouseButtonForward
 		}
 		if message == wmXButtonDown {
+			defer w.captureButtons()
 			w.pressAux(btn, at)
 			if w.mouseButtonDown(btn, at, w.countButtonClicks(btn, lParam)) {
 				return 1
@@ -3983,7 +4088,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case wmCaptureChanged:
-		if w.releasingPanCapture {
+		if w.droppingCapture {
 			return 0
 		}
 		if lParam != hwnd && clientCaptionButton(w.chrome.pressed) {
@@ -4011,14 +4116,10 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		if lParam != hwnd {
 			w.aux.Cancel()
 		}
-		if !hasActiveWinValueDrag() {
+		if lParam != hwnd && !hasActiveWinValueDrag() {
 			w.panLost()
-			if lParam != hwnd {
-				w.pressCancel()
-			}
-			if lParam != hwnd {
-				w.touch(w.fingers.Cancel(w.pointer))
-			}
+			w.pressCancel()
+			w.touch(w.fingers.Cancel(w.pointer))
 		}
 		return 0
 	case wmGesture:
@@ -4202,6 +4303,10 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		w.onDestroy(hwnd)
 		return 0
 	case wmMove:
+		if w.kind == driver.SurfacePanel && w.floating && w.sizeMoving {
+			w.panelFramed = true
+			w.anchor, w.placement = 0, driver.WindowPlaceDefault
+		}
 		if wh := webViews.Load(); wh != nil {
 			wh.moved(w)
 		}
@@ -4209,7 +4314,8 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			if w.currentDisplayID() != w.env.DisplayID {
 				w.updateEnvironment()
 			} else if f := w.windowFrame(); f != w.env.WindowFrame {
-				w.env.WindowFrame = f
+				// Maximizing, full screen and minimizing move the window before they report anything else. The frame goes with the state it belongs to, or an app that saves the frame of a normal window saves the maximized one.
+				w.env.WindowFrame, w.env.Maximized, w.env.FullScreen, w.env.Minimized = f, w.maximized(), w.chrome.fullScreen, w.minimized()
 				w.engine.SetEnvironment(w.env)
 				w.devFrame.changed(w)
 			}

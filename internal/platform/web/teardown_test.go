@@ -123,6 +123,7 @@ func TestSurfaceCloseReleasesResourcesAndUnblocksRun(t *testing.T) {
 	viewEl := helper.Call("makeTarget")
 	videoEl := helper.Call("makeTarget")
 	measureEl := helper.Call("makeTarget")
+	measureRootEl := helper.Call("makeTarget")
 	parkedEl := helper.Call("makeTarget")
 	liveEl := helper.Call("makeTarget")
 	portObj := helper.Call("makePort")
@@ -131,9 +132,12 @@ func TestSurfaceCloseReleasesResourcesAndUnblocksRun(t *testing.T) {
 	hostClosed := 0
 	s := &surface{
 		host:           hostEl,
+		measureRoot:    measureRootEl,
 		measure:        measureEl,
 		parked:         parkedEl,
 		live:           liveEl,
+		liveTimer:      js.ValueOf(15),
+		liveClear:      js.FuncOf(func(js.Value, []js.Value) any { return nil }),
 		done:           make(chan struct{}),
 		indexedStorage: &indexedStorage{name: "nsgo:test", db: dbObj, pending: make(chan struct{})},
 		hostObserver:   helper.Call("makeObserver"),
@@ -141,13 +145,15 @@ func TestSurfaceCloseReleasesResourcesAndUnblocksRun(t *testing.T) {
 		frame:          js.FuncOf(func(js.Value, []js.Value) any { return nil }),
 		frameID:        js.ValueOf(11),
 		ticking:        true,
-		timer:          js.ValueOf(12),
-		longPress:      js.FuncOf(func(js.Value, []js.Value) any { return nil }),
-		scrollTimer:    js.ValueOf(13),
-		reportScrolls:  js.FuncOf(func(js.Value, []js.Value) any { return nil }),
-		closeHost:      func() { hostClosed++ },
-		wasmObj:        g.Get("Object").New(),
-		unmountFn:      js.FuncOf(func(js.Value, []js.Value) any { return nil }),
+		pressing: pressing{
+			downs:     []*press{{timer: js.ValueOf(12)}},
+			longPress: js.FuncOf(func(js.Value, []js.Value) any { return nil }),
+		},
+		scrollTimer:   js.ValueOf(13),
+		reportScrolls: js.FuncOf(func(js.Value, []js.Value) any { return nil }),
+		closeHost:     func() { hostClosed++ },
+		wasmObj:       g.Get("Object").New(),
+		unmountFn:     js.FuncOf(func(js.Value, []js.Value) any { return nil }),
 	}
 	s.wasmObj.Set("unmount", s.unmountFn)
 
@@ -238,8 +244,8 @@ func TestSurfaceCloseReleasesResourcesAndUnblocksRun(t *testing.T) {
 	if got := state.Get("intervalsCleared").Int(); got != 2 {
 		t.Fatalf("intervalsCleared = %d, want 2 (tzTimer + video progress)", got)
 	}
-	if got := state.Get("timersCleared").Int(); got != 4 {
-		t.Fatalf("timersCleared = %d, want 4 (longPress + scrollTimer + wheelPinch + barFade)", got)
+	if got := state.Get("timersCleared").Int(); got != 5 {
+		t.Fatalf("timersCleared = %d, want 5 (longPress + scrollTimer + wheelPinch + barFade + liveTimer)", got)
 	}
 	if got := state.Get("rafCanceled").Int(); got != 2 {
 		t.Fatalf("rafCanceled = %d, want 2 (frame + displayRate)", got)
@@ -264,6 +270,12 @@ func TestSurfaceCloseReleasesResourcesAndUnblocksRun(t *testing.T) {
 	}
 	if len(s.views) != 0 || s.root != nil {
 		t.Fatalf("views/root not cleared: len=%d root=%v", len(s.views), s.root)
+	}
+	if !s.measureRoot.IsUndefined() || !s.measure.IsUndefined() {
+		t.Fatal("measureRoot/measure not cleared")
+	}
+	if !s.liveTimer.IsUndefined() || !s.liveClear.IsUndefined() {
+		t.Fatal("liveTimer/liveClear not cleared")
 	}
 	if !s.watch.tzTimer.IsUndefined() || !s.watch.tzTick.IsUndefined() {
 		t.Fatal("tzTimer/tzTick not cleared")

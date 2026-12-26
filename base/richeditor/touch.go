@@ -127,7 +127,7 @@ func handleBox(edge handleEdge, caret Rect2) Rect2 {
 	}
 }
 
-// menuBoundsAroundHandles grows r vertically by knobRoom above and below so the system edit menu leaves both handles' knobs free to touch.
+// menuBoundsAroundHandles grows r vertically by knobRoom above and below so the system edit menu and the bubble menu leave both handles' knobs free to touch.
 func menuBoundsAroundHandles(r Rect2) Rect2 {
 	return Rect2{
 		X:      r.X,
@@ -464,11 +464,11 @@ func (v *rv) endCaret(edge handleEdge) (Rect2, bool) {
 	doc := v.s.State().Doc
 	var pos int
 	if edge == edgeStart {
-		pos = SelectionNear(doc.Resolve(from), 1).From()
+		pos = v.hiddenRanges().shown(SelectionNear(doc.Resolve(from), 1).From())
 	} else {
-		pos = SelectionNear(doc.Resolve(to), -1).To()
+		pos = v.hiddenRanges().shown(SelectionNear(doc.Resolve(to), -1).To())
 	}
-	return v.CoordsAtPos(pos)
+	return v.caretAt(pos)
 }
 
 func (v *rv) handleAt(edge handleEdge) (Rect2, bool) {
@@ -494,7 +494,7 @@ func (v *rv) beginHandleDrag(edge handleEdge, page core.Point) {
 	doc := v.s.State().Doc
 	var fixed int
 	if edge == edgeStart {
-		fixed = SelectionNear(doc.Resolve(to), -1).Head()
+		fixed = v.hiddenRanges().shown(SelectionNear(doc.Resolve(to), -1).Head())
 	} else {
 		fixed = SelectionNear(doc.Resolve(from), 1).Head()
 	}
@@ -587,7 +587,7 @@ func (v *rv) openEditMenu() {
 		}
 		menu = editMenuState{kind: menuSelection, from: sel.From(), to: sel.To()}
 	} else {
-		bounds, ok = v.CoordsAtPos(sel.Head())
+		bounds, ok = v.caretAt(sel.Head())
 		menu = editMenuState{kind: menuCaret, from: sel.Head()}
 	}
 	origin, have := v.content.Bounds()

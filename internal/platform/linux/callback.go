@@ -52,7 +52,7 @@ var (
 	cbEntryFocusLeave                       uintptr
 	cbControlFocus                          uintptr
 	cbComponentFocusIn, cbComponentFocusOut uintptr
-	cbAlertChosen                           uintptr
+	cbAlertChosen, cbAlertStays             uintptr
 
 	cbWebLoadChanged         uintptr
 	cbWebLoadFailed          uintptr
@@ -62,6 +62,8 @@ var (
 	cbWebResourceStarted     uintptr
 	cbWebPolicy              uintptr
 	cbWebCreate              uintptr
+	cbWebEnterFullScreen     uintptr
+	cbWebLeaveFullScreen     uintptr
 	cbWebPermission          uintptr
 	cbWebMessage             uintptr
 	cbWebMap                 uintptr
@@ -108,6 +110,7 @@ var (
 	cbCurrentDisplayChanged uintptr
 	cbMenuActivate          uintptr
 	cbMenuIconVisible       uintptr
+	cbFloatingDrag          uintptr
 	cbTick                  uintptr
 	cbTickWatch             uintptr
 	cbDeadline              uintptr
@@ -117,6 +120,7 @@ var (
 	cbNotificationAction    uintptr
 	cbNotificationClosed    uintptr
 	cbNotificationReplied   uintptr
+	cbNotificationToken     uintptr
 	cbGlobalHotKeyResponse  uintptr
 	cbGlobalHotKeyActivated uintptr
 	cbColorPickResponse     uintptr
@@ -181,6 +185,7 @@ func init() {
 	cbComponentFocusIn = newCallback(componentFocusInCallback)
 	cbComponentFocusOut = newCallback(componentFocusOutCallback)
 	cbAlertChosen = newCallback(alertChosenCallback)
+	cbAlertStays = newCallback(alertStaysCallback)
 
 	cbShield = newCallback(shieldCallback)
 	cbTouch = newCallback(touchCallback)
@@ -200,6 +205,7 @@ func init() {
 	cbDisplaysChanged = newCallback(displaysChangedCallback)
 	cbCurrentDisplayChanged = newCallback(currentDisplayChangedCallback)
 	cbMenuActivate = newCallback(menuActivateCallback)
+	cbFloatingDrag = newCallback(floatingDragCallback)
 	cbTick = newCallback(tickCallback)
 	cbTickWatch = newCallback(tickWatchCallback)
 	cbDeadline = newCallback(deadlineCallback)

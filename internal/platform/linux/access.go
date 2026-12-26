@@ -21,7 +21,8 @@ import (
 //
 // GTK keeps a widget's role from its construction, so the views of a
 // batch get theirs as they are made, from the props and events the batch
-// carries (prepareRoles). A canvas's named parts are accessible children:
+// carries (prepareRoles), and a view whose role changes later gets a new
+// widget (syncRoles). A canvas's named parts are accessible children:
 // empty labels of their role at their bounds, which take no pointer.
 // Live regions and ItemAnnounce are announcements
 // (gtk_accessible_announce). GTK has no custom actions, nor grouping.
@@ -236,6 +237,7 @@ var roleNicks = [...]string{
 	driver.RoleMenuItemCheckbox: "menu-item-checkbox", driver.RoleMenuItemRadio: "menu-item-radio",
 	driver.RoleStatus: "status", driver.RoleSearchField: "search-box",
 	driver.RoleTreeGrid: "tree-grid", driver.RoleRowHeader: "row-header",
+	driver.RoleTabPanel: "tab-panel", driver.RoleList: "list", driver.RoleListItem: "list-item",
 }
 
 // roleNick returns the GTK role of a view: its Role's, else a text's
@@ -316,6 +318,51 @@ func (w *window) prepareRoles(b *driver.MountBatch) {
 	}
 }
 
+// syncRoles gives the views b changed new widgets where their role changed, and returns them by ID. Editors and hosted content keep theirs, which cannot change parents undisturbed.
+func (w *window) syncRoles(b *driver.MountBatch) map[driver.NodeID]bool {
+	var replaced map[driver.NodeID]bool
+	for i := range b.Items {
+		it := &b.Items[i]
+		if it.Kind != driver.ItemViewProps && it.Kind != driver.ItemEvents {
+			continue
+		}
+		v := w.view(it.ID)
+		if v == nil || v.deleted || v.widget == 0 {
+			continue
+		}
+		switch v.kind {
+		case driver.KindView, driver.KindText, driver.KindScroll, driver.KindImage, driver.KindCanvas, driver.KindModal:
+		default:
+			continue
+		}
+		role := int32(-1)
+		if nick := roleNick(v.kind, v.viewProps(), pressable(v.events)); nick != "generic" {
+			role = enumValue("role", nick)
+		}
+		if role == v.role {
+			continue
+		}
+		v.role, v.roleSet = role, true
+		w.remakeWidget(v, v.passWidget)
+		w.syncPickTarget(v)
+		w.updateAccess(v)
+		if replaced == nil {
+			replaced = map[driver.NodeID]bool{}
+		}
+		replaced[v.id] = true
+	}
+	return replaced
+}
+
+// refersTo reports whether v's accessible relations name a view of ids.
+func (v *view) refersTo(ids map[driver.NodeID]bool) bool {
+	p := v.viewProps()
+	in := func(l *[]driver.NodeID) bool {
+		return l != nil && slices.ContainsFunc(*l, func(id driver.NodeID) bool { return ids[id] })
+	}
+	return ids[p.ActiveDescendant] || in(p.LabelledBy) || in(p.Controls)
+}
+
 // newAccessibleWidget makes an instance of t with role, unless it is -1.
 func newAccessibleWidget(t uintptr, role int32) uintptr {
 	if role < 0 {
@@ -332,7 +379,7 @@ type accessState struct {
 	multiSelectable               bool
 	orientation                   driver.AccessibilityOrientation
 	min, max, now                 float32
-	ranged                        bool
+	ranged, noNow                 bool
 	states                        [8]int8 // disabled, selected, checked, pressed, expanded, hidden, busy, invalid: -1 unset, 0, 1, 2 mixed
 	testID                        string
 	set                           bool
@@ -352,7 +399,7 @@ func (w *window) updateAccess(v *view) bool {
 	old := v.access
 	n := accessState{label: label, description: p.HelpText(), valueText: p.Value.Text, level: max(p.Level, 0), position: p.Position, multiSelectable: p.MultiSelectable, orientation: p.Orientation, set: true, testID: p.TestID}
 	if p.Value.IsRange() {
-		n.ranged, n.min, n.max, n.now = true, p.Value.Min, p.Value.Max, p.Value.Now
+		n.ranged, n.noNow, n.min, n.max, n.now = true, p.Value.NoNow, p.Value.Min, p.Value.Max, p.Value.Now
 	}
 	n.states = [8]int8{-1, -1, -1, -1, -1, -1, -1, -1}
 	bit := func(b bool) int8 {
@@ -362,8 +409,9 @@ func (w *window) updateAccess(v *view) bool {
 		return 0
 	}
 	n.states[0] = bit(p.Disabled)
-	if p.Selected {
-		n.states[1] = 1
+	// An item of a selectable collection, a tab or an option also says when it is not selected, as it could be.
+	if p.Selected || p.SelectionItem || p.Role == driver.RoleTab || p.Role == driver.RoleOption {
+		n.states[1] = bit(p.Selected)
 	}
 	checkable := p.Role == driver.RoleCheckbox || p.Role == driver.RoleSwitch || p.Role == driver.RoleRadio ||
 		p.Role == driver.RoleMenuItemCheckbox || p.Role == driver.RoleMenuItemRadio
@@ -447,14 +495,14 @@ func (w *window) updateAccess(v *view) bool {
 			}
 		}
 	}
-	if n.ranged != old.ranged || n.min != old.min || n.max != old.max || n.now != old.now {
+	if n.ranged != old.ranged || n.noNow != old.noNow || n.min != old.min || n.max != old.max || n.now != old.now {
 		props := [3]int32{accEnums.propValueMin, accEnums.propValueMax, accEnums.propValueNow}
 		vals := [3]float32{n.min, n.max, n.now}
 		for i, prop := range props {
 			if prop < 0 {
 				continue
 			}
-			if !n.ranged {
+			if !n.ranged || n.noNow && prop == accEnums.propValueNow {
 				gtkAccessibleResetProperty(acc, prop)
 				continue
 			}

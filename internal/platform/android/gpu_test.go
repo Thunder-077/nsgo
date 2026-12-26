@@ -67,7 +67,7 @@ func TestGPUPipelineCompilesGLSLES300AndSamplerTable(t *testing.T) {
 	if !strings.HasPrefix(src.VertexSource, "#version 300 es\n") {
 		t.Errorf("vertex source missing #version 300 es header:\n%s", src.VertexSource)
 	}
-	if !strings.Contains(src.VertexSource, "gl_Position.z = gl_Position.z * 2.0 - gl_Position.w;") {
+	if !strings.Contains(src.VertexSource, "gl_Position = vec4(gl_Position.x, nsgo_rows < 0 ? -gl_Position.y : gl_Position.y, gl_Position.z * 2.0 - gl_Position.w, gl_Position.w);") {
 		t.Errorf("vertex source missing OpenGL clip-space Z remap:\n%s", src.VertexSource)
 	}
 	if !strings.HasPrefix(src.FragmentSource, "#version 300 es\n") {
@@ -328,7 +328,7 @@ func TestGPUFrameBinaryEncodingRoundTrip(t *testing.T) {
 	}
 
 	var w writer
-	if err := encodeGPUFrame(&w, frame); err != nil {
+	if err := encodeGPUFrame(&w, frame, 0); err != nil {
 		t.Fatalf("encodeGPUFrame: %v", err)
 	}
 	if err := checkMessage(22, len(w.buf)); err != nil {
@@ -578,7 +578,7 @@ func TestGPUFrameSplitsLargeUploadsUnderMaxMessage(t *testing.T) {
 	sawCreate := false
 	for i, ch := range chunks {
 		var w writer
-		if err := encodeGPUFrame(&w, ch); err != nil {
+		if err := encodeGPUFrame(&w, ch, 0); err != nil {
 			t.Fatalf("chunk %d encodeGPUFrame: %v", i, err)
 		}
 		if err := checkMessage(22, len(w.buf)); err != nil {
@@ -656,7 +656,7 @@ func TestGPUFrameSplitsLargeTextureUploads(t *testing.T) {
 	var rowsCovered uint32
 	for i, ch := range chunks {
 		var w writer
-		if err := encodeGPUFrame(&w, ch); err != nil {
+		if err := encodeGPUFrame(&w, ch, 0); err != nil {
 			t.Fatalf("chunk %d encodeGPUFrame: %v", i, err)
 		}
 		if err := checkMessage(22, len(w.buf)); err != nil {
@@ -868,7 +868,7 @@ func TestEncodeCreateTextureFromSource(t *testing.T) {
 		},
 	}
 	var w writer
-	if err := encodeGPUFrame(&w, frame); err != nil {
+	if err := encodeGPUFrame(&w, frame, 0); err != nil {
 		t.Fatalf("encodeGPUFrame: %v", err)
 	}
 	r := &reader{buf: w.buf}
@@ -954,6 +954,7 @@ func TestJavaGPUConstantsMatchDriver(t *testing.T) {
 		"FORMAT_ETC2_RGB8_UNORM": int(driver.GPUFormatETC2RGB8Unorm), "FORMAT_ETC2_RGB8_UNORM_SRGB": int(driver.GPUFormatETC2RGB8UnormSRGB),
 		"FORMAT_ETC2_RGBA8_UNORM": int(driver.GPUFormatETC2RGBA8Unorm), "FORMAT_ETC2_RGBA8_UNORM_SRGB": int(driver.GPUFormatETC2RGBA8UnormSRGB),
 		"FORMAT_ASTC_4X4_UNORM": int(driver.GPUFormatASTC4x4Unorm), "FORMAT_ASTC_4X4_UNORM_SRGB": int(driver.GPUFormatASTC4x4UnormSRGB),
+		"FORMAT_BC6H_RGB_UFLOAT": int(driver.GPUFormatBC6HRGBUfloat), "FORMAT_BC6H_RGB_FLOAT": int(driver.GPUFormatBC6HRGBFloat),
 		"DIM_2D": int(driver.GPUDim2D), "DIM_CUBE": int(driver.GPUDimCube), "DIM_2D_ARRAY": int(driver.GPUDim2DArray), "DIM_3D": int(driver.GPUDim3D),
 		"BUF_VERTEX": int(driver.GPUBufferVertex), "BUF_INDEX": int(driver.GPUBufferIndex),
 		"BUF_UNIFORM": int(driver.GPUBufferUniform), "BUF_COPY_DST": int(driver.GPUBufferCopyDst),
@@ -1291,7 +1292,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
 		}},
 	}
 	var w writer
-	if err := encodeGPUFrame(&w, frame); err != nil {
+	if err := encodeGPUFrame(&w, frame, 0); err != nil {
 		t.Fatalf("encodeGPUFrame compute: %v", err)
 	}
 	r := reader{buf: w.buf}

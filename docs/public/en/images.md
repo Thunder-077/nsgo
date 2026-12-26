@@ -21,7 +21,8 @@ core.Image{
 - `TintColor` recolors, `BlurRadius` blurs, `ObjectPosition` aligns.
 - `Sampling: core.ImageSamplingNearest` keeps pixel art crisp.
 - Give the image a size, or a positive finite size in its source: without one (or with an invalid size) it is 0 by 0. An `@2x` or `@1.5x` file name suffix scales bitmap pixels to points only when written as a plain positive decimal; any other suffix loads at 1 pixel per point.
-- GIF, WebP and APNG animations play by default; set `Still: true` to decode only the first frame without playing frame animations. SVGs stay sharp at any size.
+- `ImageSource.Data` takes an encoded file's bytes, such as `go:embed`'s. Never write to them again: another image needs another buffer.
+- GIF, WebP and APNG animations play by default; set `Still: true` to decode only the first frame without playing frame animations, or `StillFunc` to follow state, as a list row reused for another picture does. SVGs stay sharp at any size.
 - `core.RasterizeSVG` draws an SVG document into premultiplied RGBA pixels at a fixed size (up to 8192 per side and 16 Mi pixels total, omitting `<text>`), fitted according to its `preserveAspectRatio`, in plain Go off the main thread, for `core.ImageSource.Pixels` to show.
 - For [generating a PNG app icon](building/configuration.md#generating-an-icon-from-svg), `image/svg.Rasterize` takes SVG bytes and reports unsupported features such as `<text>` instead of leaving them out.
 
@@ -68,7 +69,7 @@ core.Image{ResizeMode: core.Contain, SourceFunc: func() core.ImageSource {
 
 ## Compressed textures
 
-`core.ImageSource.Compressed` carries a block-compressed texture (`BC1`, `BC3`, `BC7`, `ETC2` RGB8/RGBA8 linear and sRGB, or `ASTC` 4×4 linear and sRGB) with optional mip levels, and `ImageSource.Data` or `URI` also recognizes Khronos KTX 2.0 (`.ktx2`) containers with uncompressed or zlib-compressed payloads:
+`core.ImageSource.Compressed` carries a block-compressed texture (`BC1`, `BC3`, `BC6H` unsigned and signed HDR, `BC7`, `ETC2` RGB8/RGBA8 linear and sRGB, or `ASTC` 4×4 linear and sRGB) with optional mip levels, and `ImageSource.Data` or `URI` also recognizes Khronos KTX 2.0 (`.ktx2`) containers with uncompressed or zlib-compressed payloads:
 
 ```go
 atlas := core.ImageSource{
@@ -82,7 +83,7 @@ atlas := core.ImageSource{
 ```
 
 - `core.Image`, `core.Canvas` (`DrawImage*`, `DrawTintedImage*`, `DrawAtlas`, `DrawVertices`), `core.Shader` and `gpu.Device.CreateTextureFromImage` accept compressed sources like any other image.
-- Backends whose GPU supports the format upload the blocks natively (Metal on Apple targets, OpenGL ES 3.0 on Android, WebGL 2 for shaders and shaded canvas ops on the web), avoiding a full RGBA expansion in memory; unsupported formats and CPU-drawn backends decode level 0 to RGBA once and cache it.
+- Backends whose GPU supports the format upload the blocks natively (Metal on Apple targets, OpenGL ES 3.0 on Android, WebGL 2 for shaders and shaded canvas ops on the web), avoiding a full RGBA expansion in memory; unsupported formats and CPU-drawn backends decode level 0 to RGBA once and cache it, clamping `BC6H` to [0, 1], which `gpu.Device.CreateTextureFromImage` refuses with `ErrUnsupported` unless its descriptor asks for `FormatRGBA8Unorm`.
 - `cx.ImageSize` answers a `Compressed` source immediately from its dimensions, and `cx.KeepImage` pins it in the backend's image caches.
 
 ## Capture a view
@@ -144,7 +145,7 @@ Set `Format` to `gpu.FormatRGBA8UnormSRGB` for sRGB sampling, `AlphaMode` to `gp
 
 ## Decode without a view
 
-`core.DecodeImage` and `core.DecodeImageFile` decode a raster image off the main thread with the platform's native decoder (ImageIO on Apple platforms, glycin on Linux and WIC on Windows), in premultiplied sRGB; Linux and Windows fall back to the Go codecs, and other targets return `core.ErrImageDecodeUnsupported`. Apple platforms and glycin turn every format upright by its orientation, while WIC and the Go codecs turn only JPEG upright by its EXIF orientation. `core.ProbeImage` and `core.ProbeImageFile` read the dimensions as decoding gives them, without decoding a frame:
+`core.DecodeImage` and `core.DecodeImageFile` decode a raster image off the main thread with the platform's native decoder (ImageIO on Apple platforms, glycin on Linux, WIC on Windows and the runtime's `ImageDecoder` on Android), in premultiplied sRGB; Linux and Windows fall back to the Go codecs, and other targets return `core.ErrImageDecodeUnsupported`. Apple platforms, glycin and `ImageDecoder` turn every format upright by its orientation, while WIC and the Go codecs turn only JPEG upright by its EXIF orientation. `core.ProbeImage` and `core.ProbeImageFile` read the dimensions as decoding gives them, without decoding a frame:
 
 ```go
 decoded, err := core.DecodeImageFile(ctx, path, core.DecodeImageOptions{MaxEdge: 1024})
@@ -153,7 +154,7 @@ if err == nil {
 }
 ```
 
-- `DecodeImageOptions.MaxEdge` bounds the longer side in pixels, and `MaxPixels` limits the source pixels before scaling, to at most `1 << 26` on every platform (`1 << 26` when zero or more).
+- `DecodeImageOptions.MaxEdge` bounds the longer side in pixels, and `MaxPixels` limits the source pixels before scaling, to at most `12032 * 9024` on every platform, which a 108-megapixel photo fits (that limit when zero or more).
 - `DecodedImage` carries the `Image` and its original `Width` and `Height`.
 - A failure wraps `core.ImageDecode`, or `core.ImageNetwork` for a file that could not be read, as image loading's do; `errors.Is` still matches `core.ErrImageDecodeUnsupported` and `core.ErrImageTooLarge`.
 - Linux and Windows also read BMP.

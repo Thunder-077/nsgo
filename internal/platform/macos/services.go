@@ -293,6 +293,18 @@ func (s *surface) pickImages(r driver.PickRequest, id uint32) {
 	})
 }
 
+// pickMedia shows an open panel filtered to the requested media types,
+// answering with the chosen files' paths.
+func (s *surface) pickMedia(r driver.MediaRequest, id uint32) {
+	if s.test != nil && s.test.options.PickMedia != nil {
+		s.test.options.PickMedia(r, func(files []driver.File) {
+			s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Data: files})
+		})
+		return
+	}
+	s.pickFiles(r.FilesRequest(), id)
+}
+
 // pickFiles shows an open panel for the files r offers and answers with their paths.
 func (s *surface) pickFiles(r driver.FilesRequest, id uint32) {
 	if s.test != nil && s.test.options.PickFiles != nil {
@@ -377,9 +389,7 @@ func savePanel(r driver.SaveRequest) objc.ID {
 	panel.Send(sel("setNameFieldStringValue:"), apple.NSString(r.Name))
 	panel.Send(sel("setCanCreateDirectories:"), true)
 	configureFilePanel(panel, "", "", r.Start)
-	if t := apple.SaveType(r.Name); t != 0 {
-		types := objc.ID(apple.Class("NSMutableArray")).Send(sel("array"))
-		types.Send(sel("addObject:"), t)
+	if types := apple.SaveTypes(r); types != 0 {
 		panel.Send(sel("setAllowedContentTypes:"), types)
 		panel.Send(sel("setAllowsOtherFileTypes:"), true)
 	}
@@ -740,6 +750,9 @@ func (s *surface) setLevel(level driver.WindowLevel) {
 	}
 	s.level = level
 	s.applySpaces()
+	if len(overlayPanels) != 0 || s.overlayAreaSent {
+		s.tellOverlayArea(s.rootView())
+	}
 }
 
 // setWorkspaces puts the window on every space or on one (desktop.SetWindowWorkspaces).
@@ -788,25 +801,58 @@ func (s *surface) applySpaces() {
 
 // orderFront shows the window, restored when minimized or the app was
 // hidden, at the front of its level, and activates the app.
-func (s *surface) orderFront() {
+func (s *surface) orderFront() { s.orderFrontWindow(true) }
+
+// orderFrontWindow shows the window; when focus is false (initial launch show)
+// and Launch Services launched the app, activation is left to Launch Services
+// so `open -g` and background relaunches stay behind (#5496).
+func (s *surface) orderFrontWindow(focus bool) {
 	if !s.showChildWindow() {
 		return
 	}
 	defer s.syncChildWindows()
 	w := s.window
-	if objc.Send[bool](w, sel("isMiniaturized")) {
-		w.Send(sel("deminiaturize:"), objc.ID(0))
-	}
 	if s.test != nil {
+		if objc.Send[bool](w, sel("isMiniaturized")) {
+			w.Send(sel("deminiaturize:"), objc.ID(0))
+		}
 		// In front, as a user sees it, but without taking the keyboard from the app the user works in.
 		w.Send(sel("orderFrontRegardless"))
 		w.Send(sel("makeKeyWindow"))
 		s.refresh()
 		return
 	}
-	nsApp().Send(sel("unhide:"), objc.ID(0))
-	activateApp()
+	app := nsApp()
+	active := objc.Send[bool](app, sel("isActive"))
+	launching := !focus && launchLeftToSystem(active)
+	if !launching {
+		app.Send(sel("unhide:"), objc.ID(0))
+		activateApp()
+	}
+	endLaunch()
+	if objc.Send[bool](w, sel("isMiniaturized")) {
+		// Ordering the window front now would show it at once, without its animation out of the Dock, so restored does it as that ends.
+		s.restoring = true
+		w.Send(sel("deminiaturize:"), objc.ID(0))
+		return
+	}
 	w.Send(sel("makeKeyAndOrderFront:"), objc.ID(0))
+	if launching && !objc.Send[bool](app, sel("isActive")) {
+		w.Send(sel("orderFrontRegardless"))
+	}
+}
+
+// restored brings the window orderFront restored to the front once it is out of the Dock. An app in the background may not have become active before, as it had no window on screen.
+func (s *surface) restored() {
+	if !s.restoring {
+		return
+	}
+	s.restoring = false
+	if s.closed || !objc.Send[bool](s.window, sel("isVisible")) {
+		return
+	}
+	activateApp()
+	s.window.Send(sel("makeKeyAndOrderFront:"), objc.ID(0))
 }
 
 // osVersion returns macOS's version.

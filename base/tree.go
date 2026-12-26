@@ -333,9 +333,10 @@ type Tree struct {
 	Style     core.Style
 	StyleFunc func() core.Style
 	TestID    string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // TreeRow is the item a cell of a Tree shows, as signals.
@@ -419,25 +420,24 @@ func (t Tree) Render(cx *core.Scope) core.Node {
 	focused, held := core.NewSignal(cx, false), core.NewSignal(cx, 0)
 	a11y := core.NewSignal(cx, -1)
 	env := cx.Env()
-	first, last, known := 0, 0, false
+	// known: rows show whole, first to last; placed: the list said so.
+	first, last, known, placed := 0, 0, false, false
 	pendingRow := -1
 	pendingID := ""
+	// scrollTo scrolls the least that shows row whole, or its start when
+	// it is taller than the list.
 	scrollTo := func(row int) {
-		if row >= first && row <= last {
+		if known && row >= first && row <= last {
 			return
 		}
-		at := float32(1)
-		if row < first {
-			at = 0
-		}
-		list.ScrollToIndexAt(row, at, 0, false)
+		list.RevealIndex(row, false)
 	}
 	bring := func(row int) {
-		if known {
-			scrollTo(row)
-		} else {
+		if !placed {
+			// The list may not be placed yet: again once it shows rows.
 			pendingRow = row
 		}
+		scrollTo(row)
 	}
 	untrackedFlat := func() *treeFlat { return flat.GetUntracked() }
 	isOpen := func(n int) bool {
@@ -731,11 +731,10 @@ func (t Tree) Render(cx *core.Scope) core.Node {
 		Row:               row,
 		ViewabilityConfig: core.ViewabilityConfig{ItemVisiblePercentThreshold: 99.5},
 		OnViewableItemsChange: func(v core.ViewableItems) {
-			known = len(v.Viewable) > 0
-			if !known {
-				return
+			placed = true
+			if known = len(v.Viewable) > 0; known {
+				first, last = v.Viewable[0].Index, v.Viewable[len(v.Viewable)-1].Index
 			}
-			first, last = v.Viewable[0].Index, v.Viewable[len(v.Viewable)-1].Index
 			if pendingRow >= 0 {
 				r := pendingRow
 				pendingRow = -1
@@ -743,7 +742,7 @@ func (t Tree) Render(cx *core.Scope) core.Node {
 			}
 		}}
 	listStyle := core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinHeight: core.Pt(0)}.Merge(t.ListStyle)
-	return core.View{Ref: root, Class: t.Class, Style: t.Style, StyleFunc: t.StyleFunc, Role: core.RoleTree, Label: t.Label, TestID: t.TestID, OnLayout: t.OnLayout, Tooltip: t.Tooltip,
+	return core.View{Ref: root, Class: t.Class, Style: t.Style, StyleFunc: t.StyleFunc, Role: core.RoleTree, Label: t.Label, TestID: t.TestID, OnLayout: t.OnLayout, OnFocusIn: t.OnFocusIn, OnFocusOut: t.OnFocusOut, Tooltip: t.Tooltip,
 		Disabled: t.Disabled, Invalid: t.Invalid,
 		Focusable: func() bool { return !is(t.Disabled) },
 		OnFocus: func() {

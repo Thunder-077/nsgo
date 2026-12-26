@@ -5,6 +5,7 @@ package macos
 import (
 	"math"
 	"slices"
+	"structs"
 
 	"github.com/ebitengine/purego/objc"
 
@@ -45,9 +46,10 @@ var (
 	classOverlayPanel, classOverlayHost objc.Class
 	// overlayPanels are the open overlayPanels of every surface, oldest first.
 	overlayPanels []*overlayPanel
-	// overlayMonitors follow the pointer and the presses while a popup
-	// shows (followOverlayPanels).
-	overlayMonitors []objc.ID
+	// A waiting overlay needs other apps' presses before it has a panel.
+	waitingOutside     = map[*surface]bool{}
+	overlayMonitors    []objc.ID
+	overlayMonitorMask uint64
 )
 
 // overlayPanel is an overlay shown in a panel of its own.
@@ -119,7 +121,7 @@ func (s *surface) syncOverlayPanels() {
 	s.overlayDirty = false
 	root := s.rootView()
 	s.tellOverlayArea(root)
-	if s.beyondCount == 0 && len(overlayPanels) == 0 {
+	if s.beyondCount == 0 && len(overlayPanels) == 0 && !waitingOutside[s] {
 		return
 	}
 	for _, p := range slices.Clone(overlayPanels) {
@@ -127,7 +129,8 @@ func (s *surface) syncOverlayPanels() {
 			p.close()
 		}
 	}
-	if root != nil && s.window != 0 && s.beyondCount > 0 && !s.backgroundWindow() {
+	delete(waitingOutside, s)
+	if root != nil && s.window != 0 && s.beyondCount > 0 {
 		subs := root.childHost().Send(selSubviews)
 		for i := range apple.Msg(subs, selCount) {
 			v := views[subs.Send(selObjectAtIndex, i)]
@@ -162,16 +165,35 @@ func (p *overlayPanel) keeps(root *view) bool {
 		v.native.Send(selSuperview) == p.host && showsBeyond(v)
 }
 
-// tellOverlayArea gives the root view the visible area of its window's
-// screen, the menu bar and the Dock left out, in its coordinates, or none
-// while it has no screen.
+type nsEdgeInsets struct {
+	_                        structs.HostLayout
+	Top, Left, Bottom, Right float64
+}
+
+// tellOverlayArea gives the root view the part of its window's screen that
+// nothing of the system's covers at the window's level (overlayAreaRect), in
+// its coordinates, or none while it has no screen.
 func (s *surface) tellOverlayArea(root *view) {
 	var area driver.Bounds
 	ok := false
 	if root != nil && s.window != 0 && s.kind != driver.SurfaceTrayIcon && !s.closed {
 		if screen := s.window.Send(sel("screen")); screen != 0 {
+			frame := objc.Send[apple.CGRect](screen, sel("frame"))
 			visible := objc.Send[apple.CGRect](screen, sel("visibleFrame"))
-			in := objc.Send[apple.CGRect](s.window, sel("convertRectFromScreen:"), visible)
+			var safe edgeInsetsBox
+			if objc.Send[bool](screen, sel("respondsToSelector:"), sel("safeAreaInsets")) {
+				ins := objc.Send[nsEdgeInsets](screen, sel("safeAreaInsets"))
+				safe = edgeInsetsBox{Top: ins.Top, Left: ins.Left, Bottom: ins.Bottom, Right: ins.Right}
+			}
+			level := objc.Send[int](s.window, sel("level"))
+			oa := overlayAreaRect(
+				rectBox{X: frame.Origin.X, Y: frame.Origin.Y, W: frame.Size.Width, H: frame.Size.Height},
+				rectBox{X: visible.Origin.X, Y: visible.Origin.Y, W: visible.Size.Width, H: visible.Size.Height},
+				safe,
+				level,
+			)
+			screenRect := apple.Rect(oa.X, oa.Y, oa.W, oa.H)
+			in := objc.Send[apple.CGRect](s.window, sel("convertRectFromScreen:"), screenRect)
 			r := objc.Send[apple.CGRect](root.native, sel("convertRect:fromView:"), in, objc.ID(0))
 			area, ok = cgBounds(r), true
 		}
@@ -203,6 +225,9 @@ func (s *surface) canOrderOverlay() bool {
 // openOverlayPanel moves overlay v of root into a panel of its own.
 func (s *surface) openOverlayPanel(root, v *view) {
 	if !s.canOrderOverlay() {
+		if v.events.Has(driver.EventPressOutside) {
+			waitingOutside[s] = true
+		}
 		return
 	}
 	registerOverlayPanels()
@@ -673,50 +698,70 @@ func (s *surface) keyToOverlayPanel(event objc.ID) bool {
 	return true
 }
 
-// followOverlayPanels follows the pointer and the presses while overlayPanels show: a
-// panel takes the pointer only over its overlay's frame, and a press
-// beyond the surfaces' windows and panels is outside their overlays.
+// Only a panel needs pointer motion to let its shadow pass the pointer
+// through. Until then, listen just for mouse downs in other apps.
 func followOverlayPanels() {
-	if len(overlayPanels) == 0 {
+	const leftDown, leftUp, rightDown, rightUp, moved, otherDown, otherUp = 1 << 1, 1 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 25, 1 << 26
+	var mask uint64
+	if len(overlayPanels) != 0 {
+		mask = leftDown | leftUp | rightDown | rightUp | moved | otherDown | otherUp
+	} else if len(waitingOutside) != 0 {
+		mask = leftDown | rightDown | otherDown
+	}
+	if mask != overlayMonitorMask {
 		nsEvent := objc.ID(apple.Class("NSEvent"))
 		for _, m := range overlayMonitors {
 			nsEvent.Send(sel("removeMonitor:"), m)
 			m.Send(selRelease)
 		}
 		overlayMonitors = nil
+		overlayMonitorMask = mask
+	}
+	if mask == 0 {
 		return
 	}
 	if len(overlayMonitors) != 0 {
-		followPointer()
-		return
-	}
-	const leftDown, leftUp, rightDown, rightUp, moved, otherDown, otherUp = 1 << 1, 1 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 25, 1 << 26
-	mask := uint64(leftDown | leftUp | rightDown | rightUp | moved | otherDown | otherUp)
-	local := objcblock.New(func(_ objc.Block, event objc.ID) objc.ID {
-		if isPress(event) {
-			pressedBeyond(event.Send(selWindow))
-		} else {
+		if len(overlayPanels) != 0 {
 			followPointer()
 		}
-		return event
-	})
+		return
+	}
+	nsEvent := objc.ID(apple.Class("NSEvent"))
+	if len(overlayPanels) != 0 {
+		local := objcblock.New(func(_ objc.Block, event objc.ID) objc.ID {
+			if isPress(event) {
+				pressedBeyond(event.Send(selWindow))
+			} else {
+				followPointer()
+			}
+			return event
+		})
+		if m := nsEvent.Send(sel("addLocalMonitorForEventsMatchingMask:handler:"), mask, local); m != 0 {
+			overlayMonitors = append(overlayMonitors, m.Send(sel("retain")))
+		}
+		local.Release()
+		followPointer()
+	}
+	var lastPress objc.ID
+	var lastTime float64
 	global := objcblock.New(func(_ objc.Block, event objc.ID) {
 		if isPress(event) {
+			// AppKit can send the same mouse down twice to one global
+			// monitor. The address alone can be reused by a later press.
+			at := objc.Send[float64](event, selTimestamp)
+			if event == lastPress && at == lastTime {
+				return
+			}
+			lastPress, lastTime = event, at
 			pressedBeyond(0)
 		} else {
 			followPointer()
 		}
 	})
-	nsEvent := objc.ID(apple.Class("NSEvent"))
-	if m := nsEvent.Send(sel("addLocalMonitorForEventsMatchingMask:handler:"), mask, local); m != 0 {
-		overlayMonitors = append(overlayMonitors, m.Send(sel("retain")))
-	}
 	if m := nsEvent.Send(sel("addGlobalMonitorForEventsMatchingMask:handler:"), mask, global); m != 0 {
 		overlayMonitors = append(overlayMonitors, m.Send(sel("retain")))
 	}
-	local.Release()
 	global.Release()
-	followPointer()
 }
 
 // isPress reports whether event is a mouse button going down.
@@ -767,6 +812,13 @@ func pressedBeyond(w objc.ID) {
 		told = append(told, s)
 		s.pressOutsideAll()
 	}
+	if w == 0 {
+		for s := range waitingOutside {
+			if !s.closed && !slices.Contains(told, s) {
+				s.pressOutsideAll()
+			}
+		}
+	}
 }
 
 // pressOutsideAll reports a press beyond the surface's window to each view
@@ -782,6 +834,10 @@ func (s *surface) pressOutsideAll() {
 
 // closeOverlayPanels takes the surface's overlayPanels away as its window or view goes.
 func (s *surface) closeOverlayPanels() {
+	if waitingOutside[s] {
+		delete(waitingOutside, s)
+		followOverlayPanels()
+	}
 	for _, p := range slices.Clone(overlayPanels) {
 		if p.s == s {
 			p.close()

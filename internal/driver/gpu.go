@@ -49,6 +49,9 @@ const (
 	// sRGB ETC2 compressed formats, appended after existing wire values.
 	GPUFormatETC2RGB8UnormSRGB
 	GPUFormatETC2RGBA8UnormSRGB
+	// BC6H compressed HDR formats (unsigned and signed half floats, RGB only), appended after existing wire values.
+	GPUFormatBC6HRGBUfloat
+	GPUFormatBC6HRGBFloat
 )
 
 // GPUColorSpace selects the color space and transfer function of a GPU view's swapchain.
@@ -68,6 +71,18 @@ const (
 	GPUColorSpaceHDR10HLG
 	// GPUColorSpaceDisplayP3 is Display P3 primaries with sRGB transfer.
 	GPUColorSpaceDisplayP3
+)
+
+// GPUPresentMode is how a presenting GPUFrame reaches the display (gpu.PresentMode).
+type GPUPresentMode uint8
+
+const (
+	// GPUPresentVSync waits for the display's refresh; every device supports it.
+	GPUPresentVSync GPUPresentMode = iota
+	// GPUPresentMailbox shows the newest frame at the next refresh, replacing one still waiting, without tearing (GPUFeatures.PresentMailbox).
+	GPUPresentMailbox
+	// GPUPresentImmediate shows a frame as soon as it is ready, which may tear (GPUFeatures.PresentImmediate).
+	GPUPresentImmediate
 )
 
 // IsHDR reports whether c is an HDR / extended dynamic range color space.
@@ -135,6 +150,7 @@ func (f GPUTextureFormat) IsCompressed() bool {
 	switch f {
 	case GPUFormatBC1RGBAUnorm, GPUFormatBC1RGBAUnormSRGB,
 		GPUFormatBC3RGBAUnorm, GPUFormatBC3RGBAUnormSRGB,
+		GPUFormatBC6HRGBUfloat, GPUFormatBC6HRGBFloat,
 		GPUFormatBC7RGBAUnorm, GPUFormatBC7RGBAUnormSRGB,
 		GPUFormatETC2RGB8Unorm, GPUFormatETC2RGB8UnormSRGB,
 		GPUFormatETC2RGBA8Unorm, GPUFormatETC2RGBA8UnormSRGB,
@@ -166,6 +182,7 @@ func (f GPUTextureFormat) BlockSize() (width, height uint32) {
 	switch f {
 	case GPUFormatBC1RGBAUnorm, GPUFormatBC1RGBAUnormSRGB,
 		GPUFormatBC3RGBAUnorm, GPUFormatBC3RGBAUnormSRGB,
+		GPUFormatBC6HRGBUfloat, GPUFormatBC6HRGBFloat,
 		GPUFormatBC7RGBAUnorm, GPUFormatBC7RGBAUnormSRGB,
 		GPUFormatETC2RGB8Unorm, GPUFormatETC2RGB8UnormSRGB,
 		GPUFormatETC2RGBA8Unorm, GPUFormatETC2RGBA8UnormSRGB,
@@ -189,6 +206,7 @@ func (f GPUTextureFormat) BytesPerBlock() uint32 {
 		GPUFormatETC2RGB8Unorm, GPUFormatETC2RGB8UnormSRGB:
 		return 8
 	case GPUFormatBC3RGBAUnorm, GPUFormatBC3RGBAUnormSRGB,
+		GPUFormatBC6HRGBUfloat, GPUFormatBC6HRGBFloat,
 		GPUFormatBC7RGBAUnorm, GPUFormatBC7RGBAUnormSRGB,
 		GPUFormatETC2RGBA8Unorm, GPUFormatETC2RGBA8UnormSRGB,
 		GPUFormatASTC4x4Unorm, GPUFormatASTC4x4UnormSRGB:
@@ -282,6 +300,10 @@ func (f GPUTextureFormat) String() string {
 		return "BC3RGBAUnorm"
 	case GPUFormatBC3RGBAUnormSRGB:
 		return "BC3RGBAUnormSRGB"
+	case GPUFormatBC6HRGBUfloat:
+		return "BC6HRGBUfloat"
+	case GPUFormatBC6HRGBFloat:
+		return "BC6HRGBFloat"
 	case GPUFormatBC7RGBAUnorm:
 		return "BC7RGBAUnorm"
 	case GPUFormatBC7RGBAUnormSRGB:
@@ -752,6 +774,8 @@ func DefaultGPULimits() GPULimits {
 
 // GPUFeatures reports optional GPU capabilities supported by the active device.
 type GPUFeatures struct {
+	// ComputeOnly reports that the device runs no render passes, so it makes no render pipelines either.
+	ComputeOnly            bool
 	StorageBuffers         bool
 	StorageTextures        bool
 	Compute                bool
@@ -772,16 +796,20 @@ type GPUFeatures struct {
 	StencilTest bool
 	// MipmapGeneration reports support for GPUOpGenerateMipmaps (box-filtered mip chains generated on the device).
 	MipmapGeneration bool
-	// ImportD3D11Shared, ImportDMABuf and ImportIOSurface report support for GPUOpImportTexture of each GPUExternalTextureKind.
+	// ImportD3D11Shared, ImportDMABuf, ImportIOSurface and ImportCUDA report support for GPUOpImportTexture of each GPUExternalTextureKind.
 	ImportD3D11Shared bool
 	ImportDMABuf      bool
 	ImportIOSurface   bool
+	ImportCUDA        bool
 	// Texture3D reports support for GPUDim3D (volume) textures.
 	Texture3D bool
 	// RayQuery reports support for acceleration structures (BLAS/TLAS) and ray queries.
 	RayQuery bool
 	// RayQueryHardware reports that dedicated hardware traces ray queries, rather than shader cores; implies RayQuery.
 	RayQueryHardware bool
+	// PresentMailbox and PresentImmediate report that the view's surface presents with GPUPresentMailbox and GPUPresentImmediate; every surface presents with GPUPresentVSync.
+	PresentMailbox   bool
+	PresentImmediate bool
 }
 
 // GPUFormatUsage is a set of the ways a device uses textures of a format.
@@ -823,6 +851,8 @@ func (f GPUFeatures) SupportsImport(kind GPUExternalTextureKind) bool {
 		return f.ImportDMABuf
 	case GPUExternalIOSurface:
 		return f.ImportIOSurface
+	case GPUExternalCUDA:
+		return f.ImportCUDA
 	default:
 		return false
 	}
@@ -876,6 +906,8 @@ func (f GPUFeatures) SupportedCompressedFormats() []GPUTextureFormat {
 			GPUFormatBC1RGBAUnormSRGB,
 			GPUFormatBC3RGBAUnorm,
 			GPUFormatBC3RGBAUnormSRGB,
+			GPUFormatBC6HRGBUfloat,
+			GPUFormatBC6HRGBFloat,
 			GPUFormatBC7RGBAUnorm,
 			GPUFormatBC7RGBAUnormSRGB,
 		)
@@ -908,6 +940,7 @@ func (f GPUFeatures) SupportsCompressedFormat(fm GPUTextureFormat) bool {
 	switch fm {
 	case GPUFormatBC1RGBAUnorm, GPUFormatBC1RGBAUnormSRGB,
 		GPUFormatBC3RGBAUnorm, GPUFormatBC3RGBAUnormSRGB,
+		GPUFormatBC6HRGBUfloat, GPUFormatBC6HRGBFloat,
 		GPUFormatBC7RGBAUnorm, GPUFormatBC7RGBAUnormSRGB:
 		return f.TextureCompressionBC
 	case GPUFormatETC2RGB8Unorm, GPUFormatETC2RGB8UnormSRGB,
@@ -953,6 +986,8 @@ const (
 	GPUExternalDMABuf
 	// GPUExternalIOSurface is an Apple IOSurface, or a CVPixelBuffer backed by one, imported through newTextureWithDescriptor:iosurface:plane:.
 	GPUExternalIOSurface
+	// GPUExternalCUDA is a plane in CUDA device memory, which the backend copies on the GPU into a texture of its own through CUDA's graphics interop.
+	GPUExternalCUDA
 )
 
 // GPUDMABufPlane is one plane of a DMA-BUF: its file descriptor, byte offset and row pitch.
@@ -984,6 +1019,11 @@ type GPUExternalTextureDesc struct {
 	FourCC   uint32
 	Modifier uint64
 	Planes   []GPUDMABufPlane
+
+	// CUDA: the CUcontext that owns DevicePtr, the plane's CUdeviceptr, and its row pitch in bytes.
+	CUDAContext uintptr
+	DevicePtr   uint64
+	Pitch       uint32
 }
 
 // GPUSamplerDesc describes a GPU texture sampler.
@@ -1596,6 +1636,8 @@ type GPUFrame struct {
 	Passes     []GPUPass
 	DebugOps   []GPUDebugOp
 	Present    bool
+	// PresentMode is how a presenting frame reaches the display, always one the device's GPUFeatures support.
+	PresentMode GPUPresentMode
 }
 
 // GPUEventKind identifies an asynchronous report from a GPU backend to core.
@@ -1676,7 +1718,7 @@ type GPUImageLoader interface {
 // GPUSoftwareImageLoader is optionally set by a host test or backend package to decode images for GPUSoftwareDevice without linking image codecs or HTTP clients into minimal apps.
 var GPUSoftwareImageLoader any
 
-// GPUHeadlessHost is set by the host's backend when the program links it, as NSGo apps and nsgotest do (internal/platform/apple, windows or linux), to a value implementing GPUHeadlessMaker; it stays nil elsewhere. gpu.NewHardwareRenderer type-asserts it and calls the method, so, as with the feature enablers (features.go), a program that never makes a renderer links none of the device's code.
+// GPUHeadlessHost is set by the host's backend when the program links it, as NSGo apps and nsgotest do (internal/platform/apple, windows or linux), to a value implementing GPUHeadlessMaker, GPUHeadlessComputeMaker or both; it stays nil elsewhere. gpu.NewHardwareRenderer and gpu.NewComputeRenderer type-assert it and call their one method, so, as with the feature enablers (features.go), a program that makes neither renderer links none of its device's code.
 var GPUHeadlessHost any
 
 // GPUHeadlessMaker makes a hardware GPU device of no view whose surface is width by height pixels of cfg's depth and sample count, reporting its events through emit, from any goroutine.
@@ -1684,7 +1726,12 @@ type GPUHeadlessMaker interface {
 	NewGPUHeadless(cfg GPUViewConfig, width, height int, emit func(*GPUEvent)) (GPUHeadless, error)
 }
 
-// GPUHeadless is a hardware GPU device of no view, which gpu.HardwareRenderer draws with: Metal on macOS and iOS, OpenGL 4.3+ (falling back to Direct3D 11) on Windows, OpenGL on Linux. Its surface is a texture of the size it was made with. It reports what GPUEvent a view would, readbacks and errors among them, through the emit function it was made with, from any goroutine.
+// GPUHeadlessComputeMaker makes a hardware GPU device of no view for compute passes and ray queries, reporting its events through emit, from any goroutine. Its GPUFeatures.ComputeOnly tells whether it runs render passes too; its surface is a pixel nothing needs.
+type GPUHeadlessComputeMaker interface {
+	NewGPUHeadlessCompute(cfg GPUViewConfig, emit func(*GPUEvent)) (GPUHeadless, error)
+}
+
+// GPUHeadless is a hardware GPU device of no view, which gpu.HardwareRenderer draws with: Metal on macOS and iOS, OpenGL 4.3+ (falling back to Direct3D 11) on Windows, OpenGL on Linux, and Vulkan for compute alone on Windows, Linux and Android. Its surface is a texture of the size it was made with. It reports what GPUEvent a view would, readbacks and errors among them, through the emit function it was made with, from any goroutine.
 type GPUHeadless interface {
 	// Ready is the device's GPUEventDeviceReady: its generation, surface format, limits and features.
 	Ready() *GPUEvent

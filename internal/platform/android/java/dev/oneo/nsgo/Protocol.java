@@ -193,6 +193,10 @@ final class Protocol {
                 return true;
             case EXT_ASSET_PACKS:
                 return true;
+            case EXT_IMAGE_DECODE:
+                return true;
+            case EXT_DECODERS:
+                return true;
             default:
                 return false;
         }
@@ -307,7 +311,7 @@ final class Protocol {
     static final int EXT_ENGINE_HANDSHAKE = 21;
     /** Carries an in-app purchase request as JSON to the embedded host's NsgoBillingBridge (purchases.go, Purchases), answered by PURCHASE_REPLY. */
     static final int EXT_PURCHASE = 22;
-    /** Puts text on the clipboard, marked sensitive or not, or clears it if it still holds the text this runtime last put there (Services.setClipboardText, clipboard.go); sent where FEAT_CLIPBOARD was negotiated. */
+    /** Puts text on the clipboard, with its HTML or not, marked sensitive or not, or clears it if it still holds the text this runtime last put there (Services.setClipboardText, clipboard.go); sent where FEAT_CLIPBOARD was negotiated. */
     static final int EXT_CLIPBOARD = 23;
     /** EXT_CLIPBOARD's operations (clipboardSet and clipboardClear in clipboard.go). */
     static final int CLIPBOARD_SET = 1;
@@ -328,6 +332,10 @@ final class Protocol {
     static final int EXT_ASSET_PACKS = 30;
     static final int ASSET_PACKS_WATCH = 0;
     static final int ASSET_PACKS_FETCH = 1;
+    /** Asks ImageDecoder (ImageDecode) to decode or probe an image for core.DecodeImage and core.ProbeImage: request ID, flags (probe, from a file), maximum edge, maximum source pixels, then the file's path or the image's bytes, answered by IMAGE_DECODE_REPLY. */
+    static final int EXT_IMAGE_DECODE = 31;
+    /** Asks for MediaCodecList's decoders and the types ImageDecoder reads (Decoders) for core.CanPlayMedia, core.MediaDecoders and core.NativeRuntime: request ID, answered by DECODERS_REPLY. */
+    static final int EXT_DECODERS = 32;
 
     // Engine protocol version handshake constants (kept in sync with handshake.go).
     static final int PROTOCOL_VERSION = 2;
@@ -363,11 +371,33 @@ final class Protocol {
     static final long FEAT_KEYFRAME_FRAME_RATE = 1L << 16;
     /** Answers TEXT_WORD_BREAK with BreakIterator UTF-16 word boundaries (featWordBreak in handshake.go). */
     static final long FEAT_WORD_BREAK = 1L << 17;
+    /** Reads EXT_IMAGE_DECODE and answers with IMAGE_DECODE_REPLY (featImageDecode in handshake.go). */
+    static final long FEAT_IMAGE_DECODE = 1L << 18;
+    /** Reads EXT_DECODERS and answers with DECODERS_REPLY (featDecoders in handshake.go). */
+    static final long FEAT_DECODERS = 1L << 19;
+    /** Reads ITEM_CLEAR_TEXT_SELECTION in mount batches (featClearTextSelection in handshake.go). */
+    static final long FEAT_CLEAR_TEXT_SELECTION = 1L << 20;
+    /** Reads WheelActivation.Source and WheelActivation.MinHorizontalRatio at the end of ViewProps (NsgoView.props, WheelScroll.scroll; featWheelActivation in handshake.go). */
+    static final long FEAT_WHEEL_ACTIVATION = 1L << 21;
+    /** Reads Effects.Mask after ClipPath in ITEM_VIEW_STYLE (NsgoView.readDecor; featMaskImage in handshake.go). */
+    static final long FEAT_MASK_IMAGE = 1L << 22;
+    /** Reads the trailing modal/sheet preview node ID on ITEM_BACK_PREVIEW (ModalBackPreview; featModalBackPreview in handshake.go). */
+    static final long FEAT_MODAL_BACK_PREVIEW = 1L << 23;
+    /** Reads the offset of the style's shadow and the view's elevation after the keyframes in ITEM_VIEW_STYLE (NsgoView.style; featStyleShadow in handshake.go). */
+    static final long FEAT_STYLE_SHADOW = 1L << 24;
+    /** Reads KeyframeAnimation.Fill after the keyframe steps and any frame rate (Keyframes.read; featKeyframeFill in handshake.go). */
+    static final long FEAT_KEYFRAME_FILL = 1L << 25;
+    /** Reads AudioPlay's offset and loop region after its loop flag (Audio.command; featSoundRegion in handshake.go). */
+    static final long FEAT_SOUND_REGION = 1L << 26;
+    /** Reads the done token after an EXT_GPU_FRAME's flags and answers it in GPU_FRAME_DONE once the GPU has finished the frame or the frame was dropped (featGPUFrameDone in handshake.go). */
+    static final long FEAT_GPU_FRAME_DONE = 1L << 27;
     static final long SUPPORTED_FEATURES = FEAT_EXTENDED_MESSAGES | FEAT_BULK_TRANSFER | FEAT_MULTI_SURFACE
             | FEAT_GENERATION_FENCING | FEAT_PROCESS_CHANNEL | FEAT_NATIVE_CHECKPOINT | FEAT_TEXT_BATCH | FEAT_CLIPBOARD
             | FEAT_APP_SHORTCUTS | FEAT_VIDEO_FRAMES | FEAT_INSERT_TEXT | FEAT_EDIT_COMMAND | FEAT_ASSET_PACKS
             | FEAT_POPUP_MENU | FEAT_COMMIT_COMPOSITION | FEAT_SELECTION_HIGHLIGHT | FEAT_KEYFRAME_FRAME_RATE
-            | FEAT_WORD_BREAK;
+            | FEAT_WORD_BREAK | FEAT_IMAGE_DECODE | FEAT_DECODERS | FEAT_CLEAR_TEXT_SELECTION | FEAT_WHEEL_ACTIVATION
+            | FEAT_MASK_IMAGE | FEAT_MODAL_BACK_PREVIEW | FEAT_STYLE_SHADOW | FEAT_KEYFRAME_FILL | FEAT_SOUND_REGION
+            | FEAT_GPU_FRAME_DONE;
 
     /** Decoded Go reply to ENGINE_HANDSHAKE (EXT_ENGINE_HANDSHAKE payload after the sub-kind byte). */
     static final class HandshakeReply {
@@ -647,6 +677,12 @@ final class Protocol {
     static final int VIDEO_FRAME_REPLY = 54;
     /** Lists Play's downloaded asset packs: a count, then each pack's name and assets directory, then the name of the pack whose download Play failed or canceled, or an empty string (AssetPacks, assetpacks_play.go). */
     static final int ASSET_PACKS = 55;
+    /** Answers EXT_IMAGE_DECODE: request ID, error ("" for none), upright width and height, then the pixels' width, height and row stride and their premultiplied RGBA rows, none for a probe (ImageDecode, imagedecode.go); in bulk fragments when longer than one. */
+    static final int IMAGE_DECODE_REPLY = 56;
+    /** Answers EXT_DECODERS: request ID, error ("" for none), then MediaCodecList's decoders, each a name and the MediaCodec types it decodes, then the types ImageDecoder reads (Decoders, mediasupport.go). */
+    static final int DECODERS_REPLY = 57;
+    /** Answers an EXT_GPU_FRAME's done token, a long, once the GPU has finished the frame or the frame was dropped (GpuView, gpu_runtime.go). */
+    static final int GPU_FRAME_DONE = 58;
 
     // MemoryPressure levels, matching driver.MemoryPressure.
     static final int MEMORY_PRESSURE_WARNING = 1;
@@ -940,6 +976,7 @@ final class Protocol {
     static final int ITEM_EDIT_MENU = 126;
     static final int ITEM_CAPTURE = 132;
     static final int ITEM_SAVE_PHOTO = 136;
+    static final int ITEM_CLEAR_TEXT_SELECTION = 142;
     static final int ITEM_INSERT_TEXT = 144;
     static final int ITEM_EDIT_COMMAND = 147;
     static final int ITEM_COMMIT_COMPOSITION = 150;
@@ -1400,6 +1437,12 @@ final class Protocol {
         byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
         out.writeInt(bytes.length);
         out.write(bytes);
+    }
+
+    /** Returns the done token an encoded EXT_GPU_FRAME, past its sub-kind byte, carries after its flags (the flags' second bit), or 0 for none. */
+    static long gpuDoneToken(byte[] frame) {
+        if (frame == null || frame.length < 21 || !flag(frame[12] & 0xff, 1)) return 0;
+        return ((long) readIntAt(frame, 13) << 32) | (readIntAt(frame, 17) & 0xffffffffL);
     }
 
     /** Whether bit i of a flags byte is set; Go writes the first flag lowest. */

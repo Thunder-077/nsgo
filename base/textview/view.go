@@ -100,8 +100,12 @@ type TextView struct {
 	// gives a reason.
 	SpoilerTooltip func(reason string) core.Node
 	// LinkHint, when set, draws the hint of where a link goes that shows
-	// while the pointer rests on the link or an image in it.
+	// while the pointer rests on the link or an image in it, none for a
+	// link it returns nil for.
 	LinkHint func(base.LinkHint) core.Node
+	// TaskCheckbox, when set, draws what a task item's box (PartTaskMarker)
+	// shows in place of a check mark, following checked.
+	TaskCheckbox func(cx *core.Scope, checked func() bool) core.Node
 	// LinkMenu makes the menu a secondary click on a link, or on an image
 	// in one, opens: given the link's URL and the built-in items, Open Link
 	// (when a press on the link does something) and Copy Link, in the
@@ -244,6 +248,9 @@ func (tv TextView) Render(cx *core.Scope) core.Node {
 	}
 	if tv.HTMLFunc != nil {
 		tv.HTMLFunc = core.NewMemo(cx, tv.HTMLFunc).Get
+	}
+	if tv.DocumentFunc != nil {
+		tv.DocumentFunc = core.NewMemoFunc(cx, tv.DocumentFunc, equal[Document]).Get
 	}
 	var inc incrementalParser
 	doc := core.NewMemoFunc(cx, func() parsedDoc { return tv.parsed(&inc) }, nil)
@@ -922,7 +929,7 @@ func (r *renderer) listItem(cx *core.Scope, l List, item ListItem, live func() L
 		}).Get
 		children = func() []Block { return live().Children }
 	}
-	makeMarker := func(*core.Scope) core.Node {
+	makeMarker := func(cx *core.Scope) core.Node {
 		task := state()
 		if task.task {
 			parts := []Part{PartTaskMarker}
@@ -931,9 +938,15 @@ func (r *renderer) listItem(cx *core.Scope, l List, item ListItem, live func() L
 				parts = append(parts, PartTaskMarkerChecked)
 				check = "✓"
 			}
+			checked := func() bool { return task.done }
+			var mark core.Node
+			if r.tv.TaskCheckbox != nil {
+				mark = r.tv.TaskCheckbox(cx, checked)
+			} else {
+				mark = r.selectable(core.Text{Content: check, SelectionBlock: selectionIgnore})
+			}
 			return core.View{Class: r.class(parts...), StyleFunc: func() core.Style { return r.style(parts...) },
-				Role: core.RoleCheckbox, Checked: func() bool { return task.done }, SelectionBlock: selectionIgnore,
-				Children: []core.Node{r.selectable(core.Text{Content: check, SelectionBlock: selectionIgnore})}}
+				Role: core.RoleCheckbox, Checked: checked, SelectionBlock: selectionIgnore, Children: []core.Node{mark}}
 		}
 		marker := bullets[depth%len(bullets)]
 		if l.Ordered {
@@ -2226,7 +2239,7 @@ func (r *renderer) inlineImage(im Image, style func() core.Style, link func(core
 			press = r.imagePress(im)
 		}
 		if r.tv.RenderImage != nil {
-			return r.renderedImage(cx, im, press, menu, tip, true)
+			return r.renderedImage(cx, im, press, menu, tip, true, link != nil)
 		}
 		natural := core.NewSignal(cx, core.Size{})
 		return around(tip, menu, core.Style{}, core.Image{
@@ -2267,7 +2280,7 @@ func (r *renderer) image(cx *core.Scope, im Image, url, title string) core.Node 
 		press, menu, tip = r.press(url), r.linkMenu(url), r.linkHint(url, title)
 	}
 	if r.tv.RenderImage != nil {
-		return r.renderedImage(cx, im, press, menu, tip, false)
+		return r.renderedImage(cx, im, press, menu, tip, false, url != "")
 	}
 	natural := core.NewSignal(cx, core.Size{})
 	return around(tip, menu, core.Style{AlignSelf: core.AlignStart, MaxWidth: core.Pct(100)}, core.Image{
@@ -2341,11 +2354,11 @@ func (r *renderer) selectable(t core.Text) core.Text {
 // as the image and is named by its text, as NSH wraps it. In a line its
 // child starts rather than stretches: an attachment is measured in a
 // content-sized space much larger than the line, which is not the image's
-// size. As a block it stretches across the text.
-func (r *renderer) renderedImage(cx *core.Scope, im Image, press func(core.PressEvent), menu func(core.ContextMenuEvent), tip core.Node, inline bool) core.Node {
+// size. As a block it stretches across the text. Outside a link it gives way to the controls inside it, which its name would hide from screen readers.
+func (r *renderer) renderedImage(cx *core.Scope, im Image, press func(core.PressEvent), menu func(core.ContextMenuEvent), tip core.Node, inline, linked bool) core.Node {
 	var style core.Style
 	if inline {
 		style.AlignItems = core.AlignStart
 	}
-	return core.View{Label: im.Alt, Role: core.RoleImage, OnPress: press, OnContextMenu: menu, Tooltip: tip, Style: style, Children: []core.Node{r.tv.RenderImage(cx, im)}}
+	return core.View{Label: im.Alt, Role: core.RoleImage, YieldsToControls: !linked, OnPress: press, OnContextMenu: menu, Tooltip: tip, Style: style, Children: []core.Node{r.tv.RenderImage(cx, im)}}
 }

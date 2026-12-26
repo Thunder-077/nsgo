@@ -142,13 +142,13 @@ func writeLayoutTransition(w *writer, tr *driver.LayoutTransition) {
 // writeKeyframes writes the steps that Keyframes.read loads and eases between,
 // including the trailing frame-rate cap in Hz (0 for display rate).
 func writeKeyframes(w *writer, a driver.KeyframeAnimation) {
-	writeKeyframesWith(w, a, true)
+	writeKeyframesWith(w, a, true, true)
 }
 
 // writeKeyframesWith writes a keyframe animation, appending a.FrameRate only
 // when the runtime negotiated featKeyframeFrameRate so older prebuilt runtimes
 // keep reading the prior wire format.
-func writeKeyframesWith(w *writer, a driver.KeyframeAnimation, sendFrameRate bool) {
+func writeKeyframesWith(w *writer, a driver.KeyframeAnimation, sendFrameRate, sendFill bool) {
 	d, frames := a.Cycle()
 	if len(frames) > 255 {
 		last := frames[len(frames)-1]
@@ -167,6 +167,9 @@ func writeKeyframesWith(w *writer, a driver.KeyframeAnimation, sendFrameRate boo
 			rate = 0
 		}
 		w.float(rate)
+	}
+	if sendFill {
+		w.byte(byte(a.Fill))
 	}
 }
 
@@ -426,6 +429,10 @@ func writeViewPropsCaps(w *writer, p *driver.ViewProps, sendScrollTarget, sendPa
 }
 
 func writeViewPropsFull(w *writer, p *driver.ViewProps, sendScrollTarget, sendPanScrollHandoff, sendActiveDescendant, sendDocument bool) {
+	writeViewPropsWithFeatures(w, p, sendScrollTarget, sendPanScrollHandoff, sendActiveDescendant, sendDocument, false)
+}
+
+func writeViewPropsWithFeatures(w *writer, p *driver.ViewProps, sendScrollTarget, sendPanScrollHandoff, sendActiveDescendant, sendDocument, sendWheelActivation bool) {
 	role := p.Role
 	if role == driver.RoleAlertDialog {
 		// The runtime knows a dialog, which names its pane alike.
@@ -444,7 +451,7 @@ func writeViewPropsFull(w *writer, p *driver.ViewProps, sendScrollTarget, sendPa
 	w.points(a.FailOffsetY)
 	// Accessibility beyond the role, label and states.
 	w.str(p.HelpText())
-	w.flags(p.Expandable, p.Expanded, p.ElementsHidden, p.Value.IsRange())
+	w.flags(p.Expandable, p.Expanded, p.ElementsHidden, p.Value.IsRange() && !p.Value.NoNow) // RangeInfo has no range without a value
 	w.byte(byte(p.Accessible))
 	w.byte(byte(p.LiveRegion))
 	w.float(p.Value.Min)
@@ -476,9 +483,10 @@ func writeViewPropsFull(w *writer, p *driver.ViewProps, sendScrollTarget, sendPa
 	w.flags(p.SelectionArea)
 	w.byte(byte(p.Selectable))
 	w.u32(uint32(p.SelectionColor.SelectionHighlight(highlightTint)))
-	// WheelNotchesOnly takes bit 2 and ContinuesText takes bit 3 of this byte;
-	// runtimes predating either ignore the bit.
-	w.flags(p.Invalid, p.LabelPress, p.WheelNotchesOnly, p.ContinuesText)
+	// WheelNotches (Source == driver.WheelNotches) takes bit 2, ContinuesText bit 3
+	// and TouchResponder bit 4 of this byte; runtimes predating featWheelActivation
+	// still enforce WheelNotches from bit 2.
+	w.flags(p.Invalid, p.LabelPress, p.WheelActivation.Source == driver.WheelNotches, p.ContinuesText, p.TouchResponder)
 	w.u32(uint32(p.LabelFor))
 	var labels []driver.NodeID
 	if p.LabelledBy != nil {
@@ -505,6 +513,14 @@ func writeViewPropsFull(w *writer, p *driver.ViewProps, sendScrollTarget, sendPa
 	}
 	if sendDocument {
 		writeDocument(w, p.Document)
+	}
+	if sendWheelActivation {
+		w.byte(byte(p.WheelActivation.Source))
+		ratio := p.WheelActivation.MinHorizontalRatio
+		if !(ratio > 0) || math.IsInf(float64(ratio), 0) {
+			ratio = 0
+		}
+		w.float(ratio)
 	}
 }
 
@@ -901,7 +917,8 @@ func writeScreenConfig(w *writer, c *driver.ScreenConfig, sendHeaderSearch bool)
 	w.flags(c.HeaderHidden, c.HeaderTransparent, c.LargeTitle, c.CanGoBack, c.BackHidden, c.NoPopOnSwipe, c.NoPopOnBack, c.RightWithLargeTitle)
 	hasSearch := sendHeaderSearch && c.Search != nil
 	// The first byte is full: a second carries the flags added since.
-	w.flags(c.TitleFills, hasSearch)
+	// Bit 2 carries HeaderBackgroundOnScroll; older runtimes read the byte and ignore spare bits.
+	w.flags(c.TitleFills, hasSearch, c.HeaderBackgroundOnScroll)
 	w.str(c.BackTitle)
 	w.u32(uint32(c.Background))
 	w.u32(uint32(c.TitleColor))
@@ -1282,6 +1299,14 @@ func readEvent(r *reader, ids *eventIDs) (uint32, driver.Event, string, uint64) 
 		ev.ScreenPosition = ev.Page
 		ev.Pointer = driver.PointerTouch
 	}
+	switch ev.Kind {
+	case driver.EventPress, driver.EventPressDown, driver.EventPressUp, driver.EventLongPress:
+		// Touch presses carry Count >= 1 and Index >= 0; keyboard activation
+		// (Index == -1) and accessibility clicks (Count == 0) leave Pointer unset.
+		if ev.Count > 0 && ev.Index >= 0 {
+			ev.Pointer = driver.PointerTouch
+		}
+	}
 	if ev.Kind == driver.EventScreenInsets {
 		// A screen's insets come in the point (top, right) and size (bottom, left) slots.
 		ev.Insets = driver.Edges{Top: ev.Point.X, Right: ev.Point.Y, Bottom: ev.Size.Width, Left: ev.Size.Height}
@@ -1660,9 +1685,9 @@ func writeTextPrepare(w *writer, t *driver.AttributedText, surface uint32) {
 	for _, sp := range t.Spans {
 		writeDecoration(w, &sp.Style)
 	}
-	// Last, one byte per span saying whether it is hidden: the payload is length-framed, so a runtime that predates them stops before these and draws every span.
+	// Last, one byte per span saying whether it is hidden or a link: the payload is length-framed, so a runtime that predates them stops before these and draws every span.
 	for _, sp := range t.Spans {
-		w.flags(sp.Hidden)
+		w.flags(sp.Hidden, sp.Link)
 	}
 	// A first-line indent follows them only when there is one, so a runtime that predates it reads every other text unchanged.
 	if t.Style.Indent > 0 {

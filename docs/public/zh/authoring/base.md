@@ -77,7 +77,7 @@ base.Slider{
 }
 ```
 
-`Axis` 让它竖直，`Marks` 添加刻度，`OnChangeEnd` 在拖动结束时报告。
+`Axis` 让它竖直，`Marks` 添加刻度，`OnChangeEnd` 在拖动结束或松开按住的按键时报告。
 
 ## Rating
 
@@ -131,6 +131,8 @@ base.Tabs{Label: "分区", IndicatorStyle: core.Style{Height: core.Pt(2), Backgr
 }}
 ```
 
+标签的 `Controls` 列出显示其内容的视图；该视图设为 `core.RoleTabPanel` 时以这个标签命名（见[无障碍](../accessibility.md)）。
+
 方向键在标签之间移动。`Axis` 只取其中一对：横排用左右键，竖排用上下键，另一对留给页面，比如包着标签列表的滚动视图：`Axis: new(base.Horizontal)`。
 
 ## Dialog
@@ -155,7 +157,7 @@ base.ShowAlertDialog(cx, base.AlertDialog{
 
 ## Menu
 
-`base.Menu` 从你的触发器打开菜单项，`base.ContextMenu` 在指针处打开。`Checked` 让菜单项可勾选，`Indicator` 绘制它的标记：
+`base.Menu` 从你的触发器打开菜单项，`base.ContextMenu` 在指针处（或通过 `Open` 打开时在 `AnchorAt` 处）打开（每个环境只保持一个绘制的右键菜单打开；`NoLongPress` 关闭 `ContextMenu` 内置的触屏长按触发）。在 `Menu`、`ContextMenu` 或 `Popover` 上设置 `NoCloseOnPressOutside` 可在点击外部时保持弹层打开（桌面端仍报告 `OnCancel`），或在 `Menu`、`ContextMenu` 上设置 `ConsumeOutsidePress` 让点击外部仅关闭弹层而不穿透到底下内容。`Checked` 让菜单项可勾选，`Indicator` 绘制它的标记：
 
 ```go
 base.Menu{Trigger: core.Text{Content: "操作"}, Children: []core.Node{

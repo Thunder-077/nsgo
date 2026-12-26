@@ -123,10 +123,14 @@ type Tree struct {
 	labels, labelled []*node
 	// tooltips registers anchors; described retains their previous description targets.
 	tooltips, described []*node
+	tooltipNext         map[*node]string
+	dirtyTooltips       []*node
 	tooltipsDirty       bool
-	headerViews         []*node
-	inputBars           []*node
-	status              statusBars
+	// tipHovered holds the views with a tooltip the mouse is over, outermost first; only the innermost one's tooltip shows (hoverTip).
+	tipHovered  []*node
+	headerViews []*node
+	inputBars   []*node
+	status      statusBars
 	// topBackground is the color WindowSetBackground last gave the window's default title bar (emitWindowBackground).
 	topBackground  Color
 	topBgDirty     bool
@@ -184,6 +188,9 @@ type Tree struct {
 	// auxClicks are the aux clicks reported since the last commit, which hands them out once its first round has taken away what the release's OnMouseUp removed.
 	auxClicks []auxClick
 	backs     []*backHandler
+	// backPlaces keeps where the back handlers show, as of keyPlaces round backPlacesRound, until something they depend on changes (invalidateBackPlacesFor).
+	backPlaces      *keyPlaces
+	backPlacesRound uint64
 	// regions are the live regions, which the views do not number: an owner may have no view but a region, as a Holder's content may (keyPlaces).
 	regions map[*node]struct{}
 	// placeholderSizers size placeholders from the rows built beside them:
@@ -203,10 +210,13 @@ type Tree struct {
 	backProgress *backHandler
 	backEdge     BackEdge
 	// history is the depth ItemHistory last sent, which historyAgain
-	// sends again, and historyTaken its BackTaken.
+	// sends again, and historyTaken its BackTaken. instantBack is set for
+	// one commit when a browser-animated back (PopStateEvent.hasUAVisualTransition)
+	// already transitioned visually so popped screens leave at once.
 	history      int
 	historyTaken bool
 	historyAgain bool
+	instantBack  bool
 	alertID      uint32
 	menuActions  map[uint32]menuAction
 	// viewMenuActions are the items of the views' own menus (IOSViewProps.Menu), by ID.
@@ -313,6 +323,8 @@ type Tree struct {
 	bars          ScrollbarMaker
 	watches       []*scrollWatch
 	boundsWatches []*boundsWatch
+	// directionWatches hear views turn right to left and back (direction.go).
+	directionWatches []*directionWatch
 	// focus is the node with the keyboard focus, whatever tracks it,
 	// blurredHidden is the hidden focused editor whose blur was already sent
 	// while waiting for the platform's EventBlur, and focusChain is the focus
@@ -342,8 +354,12 @@ type Tree struct {
 	focusByKeyboard bool
 	focusHint       *node
 	focusNoReveal   *node
+	// focusAsked is the view the app last asked to focus, by a Ref's Focus or an input's AutoFocus, and modalFocus the one an opening modal gave the focus until the platform reports a focus or the user gives input (focusModal).
+	focusAsked, modalFocus *node
 	// activated is the owner of the view the user's input last landed on, a press, a touch or a menu chosen, until the commit after it, which lets a confined owner move the focus (mayMoveFocus).
 	activated *Scope
+	// yielding are the views with YieldsToControls (updateYielding).
+	yielding []*node
 	// frames are the views other than the root and modals that host a confined owner's overlays (Scope.Confine), which layout places after the root's.
 	frames []*node
 	// reveals are the Reveals asked for, done at the commit's layout.
@@ -455,6 +471,10 @@ type nodeExtra struct {
 	// tooltipOwner marks the synthetic root containing an anchor's hint.
 	tooltipOwner       *node
 	tooltipDescription string
+	// tooltipNames says tooltipDescription is plain text for this element alone, which names it when nothing else does.
+	tooltipNames bool
+	// yields is View.YieldsToControls, and yielded that such a view holds an accessible control now (updateYielding).
+	yields, yielded bool
 
 	labels *labelRelations
 	// viewMenu is the system's menu a tap on the view opens (IOSViewProps.Menu).
@@ -1403,9 +1423,12 @@ type scrollNode struct {
 	// barHost holds the bar (scrollbars.go).
 	ownBar        ScrollbarMaker
 	hideIndicator bool
-	barHost       *node
-	bar           *Signal[ScrollbarMaker]
-	barBox        *Signal[Bounds]
+	// flexContent is Scroll.FlexContent, and contentGrow the growth it takes from its children (syncContentGrow).
+	flexContent bool
+	contentGrow float32
+	barHost     *node
+	bar         *Signal[ScrollbarMaker]
+	barInset    *Signal[Edges]
 	// sent and sentContent are the config and content size last sent.
 	sent        driver.ScrollConfig
 	sentContent Size
@@ -1756,7 +1779,7 @@ func (t *Tree) SetEnvironment(env Environment) {
 			}
 		}
 	}
-	safe, headers := e.safe.GetUntracked(), e.headers
+	safe, kb, headers := e.safe.GetUntracked(), e.keyboard.GetUntracked(), e.headers
 	// In one batch, so what reads the environment sees all of it new.
 	rt := t.rt
 	rt.check()
@@ -1798,6 +1821,9 @@ func (t *Tree) SetEnvironment(env Environment) {
 	// Modals and system headers are placed by the safe area.
 	if e.safe.GetUntracked() != safe || e.headers != headers {
 		t.markLayout(t.view)
+	} else if e.keyboard.GetUntracked() != kb && t.overlayOps != nil {
+		// The room beside a stationary anchor can change without moving any view.
+		t.overlayOps.followAnchoredOverlays(t)
 	}
 	// Resolving and emitting read parts of the environment directly, such as an image's scale; views that held back pixels send their latest version once the surface shows.
 	if environmentNeedsFullRound(previous, env) || t.pixelsHeld && env.Lifecycle != LifecycleBackground {
@@ -1827,6 +1853,7 @@ func environmentNeedsFullRound(previous, env Environment) bool {
 	previous.CameraPreview = env.CameraPreview
 	previous.Cameras = env.Cameras
 	previous.GPU = env.GPU
+	previous.CanvasShaders = env.CanvasShaders
 	previous.Audio = env.Audio
 	previous.AudioSchedule = env.AudioSchedule
 	previous.AudioPlaybackControls = env.AudioPlaybackControls
@@ -1917,6 +1944,7 @@ func (t *Tree) newNode(kind driver.ViewKind, parent *node, owner *Scope) *node {
 			}
 		})
 	}
+	t.invalidateBackPlacesFor(n)
 	return n
 }
 
@@ -1961,11 +1989,7 @@ func (t *Tree) childrenChanged(n *node) {
 	if n == nil {
 		return
 	}
-	if n.hasFlag(flagHasTooltip) {
-		t.tooltipsDirty = true
-	} else {
-		t.noteTooltipChange(n)
-	}
+	t.noteTooltipChange(n)
 	n.invalidateFlat()
 	if n.flags&flagChildrenQueued != 0 && n.childrenDirty && n.layoutDirty && len(t.relationSources) == 0 &&
 		(!t.peerStyled || n.flags&flagPeerQueued != 0) && n.flags&flagClassKidsQueued != 0 {
@@ -2131,6 +2155,7 @@ func (t *Tree) discard(n *node) {
 		return
 	}
 	t.invalidatePageOrigins()
+	t.invalidateBackPlacesFor(n)
 	if n.hasFlag(flagElement) {
 		// An element only leaves; its owner releases it.
 		n.parent = nil
@@ -2145,8 +2170,12 @@ func (t *Tree) discard(n *node) {
 			d.target = nil
 		}
 	}
-	if len(t.tooltips) > 0 || len(t.described) > 0 {
+	if n.tip != nil {
+		t.queueDirtyTooltip(n)
+	} else if n.tooltipDescription != "" || n.hasFlag(flagHasTooltip) {
 		t.tooltipsDirty = true
+	} else {
+		t.noteTooltipChange(n)
 	}
 	t.setPaletteSub(n, nil, false, false)
 	if n.kind == 0 {
@@ -2191,6 +2220,12 @@ func (t *Tree) discard(n *node) {
 	}
 	if t.focusNoReveal == n {
 		t.focusNoReveal = nil
+	}
+	if t.focusAsked == n {
+		t.focusAsked = nil
+	}
+	if t.modalFocus == n {
+		t.modalFocus = nil
 	}
 	if t.peeking == n {
 		t.peeking = nil
@@ -2569,9 +2604,12 @@ func (t *Tree) finishRestyle(n *node, z int, sticky bool, lines int, overflow El
 			delete(t.cull.cols, parent)
 		}
 	}
-	if n.style.Display != display && len(t.keys) > 0 {
-		// The bindings of what it hides leave the keymap, and come back as it shows (keyActive).
-		t.keysChanged = true
+	if n.style.Display != display {
+		t.backPlaces = nil
+		if len(t.keys) > 0 {
+			// The bindings of what it hides leave the keymap, and come back as it shows (keyActive).
+			t.keysChanged = true
+		}
 	}
 	if (n.style.Display != display || n.style.Visibility != visibility) && n.hasFlag(flagHasTooltip) {
 		t.tooltipsDirty = true
@@ -2701,6 +2739,13 @@ func (t *Tree) focusReported(n *node, focused bool) {
 			// A stop the keyboard reaches scrolls into view.
 			t.reveals = append(t.reveals, reveal{n: n, opts: RevealOptions{Vertical: ScrollAlignNearest, Horizontal: ScrollAlignNearest}})
 		}
+		if n != nil {
+			if n == t.modalFocus {
+				// What a dialog focuses as it opens shows no tooltip, which would cover the dialog and take the first Escape.
+				t.focusByKeyboard = false
+			}
+			t.modalFocus = nil
+		}
 		t.focus, t.blurredHidden, t.focusMoved = n, nil, true
 		t.changed = true
 		// Confined bindings and those yielding to text-sensitive menu items follow the focus.
@@ -2727,7 +2772,7 @@ func (t *Tree) focusReported(n *node, focused bool) {
 // pointer leaves a focus that shows as it is, as only a move of the focus
 // decides again.
 func (t *Tree) inputModality(m uint32) {
-	t.modality = m
+	t.modality, t.modalFocus = m, nil
 	if m == driver.ModalityKeyboard && t.focus != nil && !t.focusVisible {
 		t.focusVisible = true
 		t.focusMoved, t.changed = true, true
@@ -3215,6 +3260,12 @@ func (t *Tree) setViewParts(n *node, v *View) {
 	if v.MatchID != "" || n.nodeExtra != &zeroExtra {
 		n.ownExtra().match = v.MatchID
 	}
+	if v.YieldsToControls != n.yields {
+		n.ownExtra().yields = v.YieldsToControls
+		if v.YieldsToControls && !slices.Contains(t.yielding, n) {
+			t.yielding = append(t.yielding, n)
+		}
+	}
 	if v.KeyContext != "" {
 		if c, err := parseKeyContext(v.KeyContext); err != nil {
 			logging.Warnf("%v", err)
@@ -3230,9 +3281,9 @@ func (t *Tree) setViewParts(n *node, v *View) {
 		dropValueTypes = &types
 	}
 	n.setProps(driver.ViewProps{Role: v.Role, Label: v.Label, Hint: v.Hint, Description: v.AccessibilityDescription,
-		LiveRegion: liveRegion(v.Role, v.LiveRegion), Orientation: v.AccessibilityOrientation, TestID: v.TestID, MultiSelectable: v.MultiSelectable, WindowDrag: v.Desktop.WindowDrag, SelectionArea: v.Selectable, PointerEvents: v.PointerEvents, HitSlop: v.HitSlop,
+		LiveRegion: liveRegion(v.Role, v.LiveRegion), Orientation: v.AccessibilityOrientation, TestID: v.TestID, MultiSelectable: v.MultiSelectable, WindowDrag: v.Desktop.WindowDrag, TouchResponder: v.Responder != nil && len(v.Responder.Claims) > 0, SelectionArea: v.Selectable, PointerEvents: v.PointerEvents, HitSlop: v.HitSlop,
 		DelayLongPress: v.DelayLongPress, NoFocus: v.NoFocus, FocusScope: v.FocusScope, Ripple: v.Android.Ripple,
-		PanActivation: v.PanActivation, PanScrollHandoff: v.PanScrollHandoff, WheelNotchesOnly: v.WheelNotchesOnly, DragFilesMove: v.Desktop.DragFilesMove,
+		PanActivation: v.PanActivation, PanScrollHandoff: v.PanScrollHandoff, WheelActivation: v.WheelActivation, TouchPassive: v.TouchPassive, DragFilesMove: v.Desktop.DragFilesMove,
 		AcceptsValueDrop: v.Desktop.OnValueDrop != nil, DropValueActions: driver.DragActions(v.Desktop.DropValueActions), DropValueTypes: dropValueTypes})
 	if v.IOS.BackdropMaterial != 0 || v.Android.Elevation != 0 || n.nodeExtra != &zeroExtra {
 		ex := n.ownExtra()
@@ -3506,6 +3557,19 @@ func (t *Tree) inputSourced(v Input) (focus, blur func()) {
 		}
 }
 
+// bindInputConfig has dst, a part of input n's config that changes no layout, follow fn.
+func bindInputConfig[T comparable](t *Tree, cx *Scope, n *node, fn func() T, dst *T) {
+	if fn == nil {
+		return
+	}
+	cx.renderEffect(func() {
+		if v := fn(); v != *dst {
+			*dst = v
+			t.touch(n)
+		}
+	})
+}
+
 func (t *Tree) mountInput(cx *Scope, parent *node, v Input) {
 	n := t.newNode(driver.KindInput, parent, cx)
 	t.setLabels(n, nil, v.LabelledBy)
@@ -3597,22 +3661,11 @@ func (t *Tree) mountInput(cx *Scope, parent *node, v Input) {
 			}
 		})
 	}
-	if v.ReadonlyFunc != nil {
-		cx.renderEffect(func() {
-			if r := v.ReadonlyFunc(); r != in.config.Readonly {
-				in.config.Readonly = r
-				t.touch(n)
-			}
-		})
-	}
-	if v.KeyboardTypeFunc != nil {
-		cx.renderEffect(func() {
-			if k := v.KeyboardTypeFunc(); k != in.config.KeyboardType {
-				in.config.KeyboardType = k
-				t.touch(n)
-			}
-		})
-	}
+	bindInputConfig(t, cx, n, v.MaskedFunc, &in.config.Masked)
+	bindInputConfig(t, cx, n, v.ReadonlyFunc, &in.config.Readonly)
+	bindInputConfig(t, cx, n, v.KeyboardTypeFunc, &in.config.KeyboardType)
+	bindInputConfig(t, cx, n, v.ReturnKeyTypeFunc, &in.config.ReturnKey)
+	bindInputConfig(t, cx, n, v.SubmitBehaviorFunc, &in.config.SubmitBehavior)
 	if v.SelectedRange != nil {
 		// After the value, which the commit sends before its commands.
 		cx.renderEffect(func() {
@@ -3650,7 +3703,7 @@ func (t *Tree) mountScroll(cx *Scope, parent *node, v Scroll) {
 	t.setRef(n, v.Ref)
 	t.scrolls = append(t.scrolls, n)
 	sc := &scrollNode{config: driver.ScrollConfig{Horizontal: v.Horizontal, HideIndicator: v.HideIndicator}, effects: v.EdgeEffects,
-		ownBar: v.Bar, hideIndicator: v.HideIndicator}
+		ownBar: v.Bar, hideIndicator: v.HideIndicator, flexContent: v.FlexContent}
 	sc.Epoch = &t.pageEpoch
 	n.ownExtra().scroll = sc
 	t.bindScrollSpec(cx, n, scrollSpec{behavior: v.Behavior, behaviorFunc: v.BehaviorFunc, offset: v.ContentOffset,
@@ -3818,7 +3871,7 @@ func (t *Tree) Dispatch(ev driver.Event) {
 		if h := t.previewing; h != nil && ev.ID != 0 && ev.ID == t.previewed {
 			// The gesture moved the handler's views: it takes the moving one away.
 			t.previewing, t.previewed = nil, 0
-			if !h.owner.Disposed() {
+			if !h.owner.Disposed() && t.activeBackHandler() == h {
 				t.within(h.owner, h.previewed)
 				t.changed = true
 				return
@@ -3870,8 +3923,8 @@ func (t *Tree) Dispatch(ev driver.Event) {
 		t.backProgressed(ev)
 		return
 	case driver.EventBackStarted:
-		moving, uncovered, scrim := t.backPreview(ev)
-		t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemBackPreview, ID: moving, Uncovered: uncovered, Scrim: scrim})
+		moving, uncovered, scrim, modal := t.backPreview(ev)
+		t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemBackPreview, ID: moving, Uncovered: uncovered, Scrim: scrim, Count: uint32(modal)})
 		t.changed = true
 		return
 	case driver.EventScreenHeader:
@@ -4096,13 +4149,13 @@ func (t *Tree) Dispatch(ev driver.Event) {
 		t.setState(n, stateHovered, true)
 		mouse(h.mouseEnter)
 		if n.tip != nil {
-			call(n.tip.show)
+			t.hoverTip(n, true)
 		}
 	case driver.EventMouseLeave:
 		t.setState(n, stateHovered, false)
 		mouse(h.mouseLeave)
 		if n.tip != nil {
-			call(n.tip.hide)
+			t.hoverTip(n, false)
 		}
 		if n.text != nil {
 			t.hoverSpan(n, ev, true)
@@ -4685,8 +4738,10 @@ func (t *Tree) wheel(n *node, ev driver.Event) bool {
 // first) and, whenever a handler calls ContextMenuEvent.Decline, continues out
 // through enabled enclosing views with OnContextMenu up to any hoist boundary.
 func (t *Tree) dispatchContextMenu(n *node, ev driver.Event) {
+	var anchor Bounds
 	if in := n.input; in != nil {
 		in.edits = EditAction(ev.Count)
+		anchor = inputContextMenuAnchor(t.surfaceBounds(n), ev.Page, ev.Bounds)
 	}
 	if n.disabledInTree() {
 		return
@@ -4706,7 +4761,7 @@ func (t *Tree) dispatchContextMenu(n *node, ev driver.Event) {
 	}
 	if fn := n.h.contextMenu; fn != nil {
 		declined = false
-		e := ContextMenuEvent{Position: ev.Point, PagePosition: ev.Page, Modifiers: ev.Modifiers, declined: &declined}
+		e := ContextMenuEvent{Position: ev.Point, PagePosition: ev.Page, Modifiers: ev.Modifiers, Anchor: anchor, declined: &declined}
 		t.within(n.owner, func() { fn(e) })
 		if !declined {
 			return
@@ -4723,7 +4778,7 @@ func (t *Tree) dispatchContextMenu(n *node, ev driver.Event) {
 		}
 		if !p.disabledInTree() && p.h.contextMenu != nil {
 			declined = false
-			e := ContextMenuEvent{Position: p.surfacePoint(ev.Page), PagePosition: ev.Page, Modifiers: ev.Modifiers, declined: &declined}
+			e := ContextMenuEvent{Position: p.surfacePoint(ev.Page), PagePosition: ev.Page, Modifiers: ev.Modifiers, Anchor: anchor, declined: &declined}
 			fn := p.h.contextMenu
 			t.within(p.owner, func() { fn(e) })
 			if !declined {
@@ -4928,6 +4983,9 @@ func hitWith(n *node, p Point, ok func(*node) bool) (NodeID, Point) {
 
 // command queues a command item for n after the next commit's changes.
 func (t *Tree) command(kind driver.ItemKind, n *node) {
+	if kind == driver.ItemFocus {
+		t.focusAsked = n
+	}
 	t.commands = append(t.commands, driver.MountItem{Kind: kind, ID: n.id})
 	t.changed = true
 }

@@ -30,10 +30,8 @@ type alert struct {
 
 // showAlert draws c over the page and its app, which keep running.
 func (s *surface) showAlert(c *driver.AlertConfig) {
-	ink, panel, line, muted, danger := "#1f2328", "#ffffff", "#d0d7de", "#59636e", "#cf222e"
-	if s.env.Dark {
-		ink, panel, line, muted, danger = "#e6edf3", "#2d333b", "#444c56", "#9198a1", "#ff7b72"
-	}
+	pal := alertPalette(s.env.Dark)
+	ink, panel, line, muted, danger := pal.ink, pal.panel, pal.line, pal.muted, pal.danger
 	add := func(tag string, parent js.Value, style map[string]string) js.Value {
 		el := s.doc.Call("createElement", tag)
 		setStyle(el, style)
@@ -247,7 +245,7 @@ func (s *surface) alertField(a *alert, c *driver.AlertConfig, actions []driver.A
 	enable()
 	a.listeners.on(a.input, "input", func(js.Value) { enable() })
 	a.listeners.on(a.input, "keydown", func(e js.Value) {
-		if e.Get("key").String() != "Enter" || e.Get("isComposing").Bool() || enter < 0 || a.buttons[enter].Get("disabled").Bool() {
+		if e.Get("key").String() != "Enter" || composingKey(e) || enter < 0 || a.buttons[enter].Get("disabled").Bool() {
 			return
 		}
 		e.Call("preventDefault")

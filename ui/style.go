@@ -58,6 +58,15 @@ func ReduceMotion(cx *core.Scope) bool { return core.Untracked(cx, cx.Env().Redu
 var quick = core.Transition{Duration: 120 * time.Millisecond, Easing: core.EaseOut,
 	Properties: core.TransitionBackground | core.TransitionBorder}
 
+// stateMotion is quick, or none under reduced motion. Read it in a
+// StyleFunc so a runtime change of ReduceMotion follows in place.
+func stateMotion(cx *core.Scope) core.Transition {
+	if cx.Env().ReduceMotion() {
+		return core.Transition{}
+	}
+	return quick
+}
+
 // The motion of popups, as macOS's: a menu or a dropdown (Menu,
 // ContextMenu, Select, Combobox, DatePicker) shows at once and fades out,
 // a Popover grows in from slightly smaller, and a Tooltip fades. Under
@@ -98,9 +107,12 @@ func line(content string, s core.Style, lines int) core.Node {
 	return core.Text{Content: content, MaxLines: lines, Style: s}
 }
 
+var dimmedStyle = core.Style{Opacity: core.Alpha(0.45), Cursor: core.CursorDefault}
+
 // Dimmed is a disabled control: faded, with nothing under the pointer.
+// Treat the returned style as read-only.
 func Dimmed() *core.Style {
-	return &core.Style{Opacity: core.Alpha(0.45), Cursor: core.CursorDefault}
+	return &dimmedStyle
 }
 
 // scrim is the backdrop behind a dialog or a sheet.
@@ -137,14 +149,18 @@ func sheetPanel(cx *core.Scope, side core.Placement) core.Style {
 // sheetContent is a bottom sheet's padded content, clear of the safe
 // area, under the grabber the sheet draws when grabber is set.
 func sheetContent(children []core.Node, grabber bool, style core.Style, styleFunc func() core.Style) []core.Node {
+	return []core.Node{core.View{Style: sheetContentStyle(grabber).Merge(style), StyleFunc: styleFunc, Children: children}}
+}
+
+// sheetContentStyle is the style of a bottom sheet's content before the app's.
+func sheetContentStyle(grabber bool) core.Style {
 	pad := core.All(16)
 	if grabber {
 		// The grabber stands 8 points from the top; the content keeps
 		// the 8 points and gap it had below it.
 		pad.Top = 8 + 12
 	}
-	contentStyle := core.Style{Padding: pad, PaddingEnv: core.EnvEdges{Bottom: core.EnvSafeArea}, Gap: 12, FlexShrink: core.Shrink(1)}.Merge(style)
-	return []core.Node{core.View{Style: contentStyle, StyleFunc: styleFunc, Children: children}}
+	return core.Style{Padding: pad, PaddingEnv: core.EnvEdges{Bottom: core.EnvSafeArea}, Gap: 12, FlexShrink: core.Shrink(1)}
 }
 
 // tooltipBubble is a tooltip's look: content in the page's color on a

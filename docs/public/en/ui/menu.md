@@ -39,7 +39,7 @@ ui.Menu{Trigger: ui.Button{Text: "View", Variant: ui.ButtonGhost}, Children: []c
 
 ## Context menus
 
-`ui.ContextMenu` opens items on a right-click, or a long press on touch screens:
+`ui.ContextMenu` opens items on a right-click, or a long press on touch screens (`NoLongPress` turns the touch hold off, and `AnchorAt` places a menu opened through `Open`):
 
 ```go preview=menu/context height=220
 ui.ContextMenu{Trigger: fileRow, Children: []core.Node{
@@ -52,7 +52,7 @@ A text field in the trigger opens these items in place of the platform's edit me
 
 ## System menus
 
-`base.MenuButton` opens the system's own menu from its content: UIKit's menu on iOS, the popup menu on Android and the context menu on macOS, Windows and Linux. It takes `core.MenuItem`s (including an optional `Subtitle` shown under the label on iOS and macOS 14.4+), as `desktop.PopupMenu` does, and lists them in their order wherever the menu opens. The web shows none, so give it a `ui.Menu` there.
+`base.MenuButton` opens the system's own menu from its content: UIKit's menu on iOS, the popup menu on Android and the context menu on macOS, Windows and Linux. It takes `core.MenuItem`s (including an optional `Symbol` for SF Symbols on macOS and iOS, and `Subtitle` shown under the label on iOS and macOS 14.4+), as `desktop.PopupMenu` does, and lists them in their order wherever the menu opens. The web shows none, so give it a `ui.Menu` there. With `GlassEffect` in its style, its glass and content morph into the menu on iOS 26 and later, as the system's buttons do, unless content such as a badge reaches outside it.
 
 ```go
 base.MenuButton{Label: "Sort", Children: []core.Node{sortLabel}, Items: func() []core.MenuItem {
@@ -65,6 +65,6 @@ base.MenuButton{Label: "Sort", Children: []core.Node{sortLabel}, Items: func() [
 
 ## Keyboard
 
-Escape or a press outside closes a menu unless `NoCloseOnPressOutside` is set (which still reports `OnCancel` on desktops). Arrow keys move through items, Right opens a submenu, and Return chooses.
+Escape or a press outside closes a menu unless `NoCloseOnPressOutside` is set (which still reports `OnCancel` on desktops); `ConsumeOutsidePress` closes a popup menu on an outside press without passing that press through to what is underneath. Arrow keys move through items, Right opens a submenu, and Return chooses.
 
 Need your own look? Use [`base.Menu`](../authoring/base.md#menu).

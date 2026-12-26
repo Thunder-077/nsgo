@@ -89,8 +89,9 @@ desktop.RegisterHotKey(cx, "alt+space", lookup.Toggle)
 ```
 
 - `Transparent` 面板只显示你画的内容，所以只有卡片的圆角和阴影可见。`FitContent` 让面板适应内容尺寸。
-- `HideOnBlur` 在失去焦点时隐藏；`NoActivate` 让键盘焦点留在原处。
+- `HideOnBlur` 在失去焦点时隐藏；`NoActivate` 让键盘焦点留在原处；Wayland 上除停靠面板外，合成器会在面板显示时让它获得焦点。
 - `Frame`（设置 `Move: true`）在 `Show`、`Focus` 或 `Toggle` 时按精确屏幕坐标放置面板，不裁剪到显示器的可见区域，适合需要覆盖整块屏幕（包括菜单栏和 Dock）的浮层；在 `Show` 之前调用带 `Move: true` 的 `desktop.SetWindowFrame` 同样会保留该精确区域。`NoAnimation` 关闭平台的显示和隐藏过渡动画（macOS 上为 `NSWindowAnimationBehaviorNone`，Windows 上禁用 DWM 过渡）。
+- `Floating` 在 macOS、Windows 和 Linux 上打开可自由定位的置顶悬浮面板，可用 `Window.SetFrame` / `desktop.SetWindowFrame` 以及标记了 `Desktop.WindowDrag` 的视图拖动，并在 `Hide` 与 `Show` 之间保留用户拖动后的位置；Wayland 上通过 `gtk4-layer-shell`（`zwlr_layer_shell_v1`）使用左上角锚点与动态边距实现，不可用时保持隐藏并触发 `Window.OnPlacementError`（`Dock.Edge` 优先于 `Floating`）。
 - 在 macOS 上，背景材质会让透明面板后面的桌面呈现磨砂效果：
 
 ```go
@@ -119,7 +120,7 @@ panel.Show()
 
 `desktop.NewTray` 在菜单栏或通知区域添加图标，带 `Menu`、`OnClick` 或 `Panel`。`TrayOptions.View` 绘制动态图标；`Title` 在 macOS 上在旁边显示文字。
 
-macOS 会隐藏放不下的图标。`tray.Visible()` 说明用户能否看到它，应用可以改为显示自己的控件：
+macOS 26 及更早版本会隐藏放不下的图标；macOS 27 把它们收进菜单栏的箭头里，仍算可见。`tray.Visible()` 说明用户能否找到图标，应用可以改为显示自己的控件：
 
 ```go
 tray := desktop.NewTray(app, desktop.TrayOptions{Title: "0:42"})

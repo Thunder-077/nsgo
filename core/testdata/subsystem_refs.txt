@@ -393,6 +393,9 @@ withinSight node.nativeParent
 withinSight nodeExtra.scroll
 withinSight scrollNode.config
 
+scheduler -> services
+Deferred.Render watchChunkRetry
+
 reactive -> lifecycle
 AsyncMemo.Err runtime.check
 AsyncMemo.Get runtime.check
@@ -487,6 +490,7 @@ Dynamic Node
 Dynamic.Render Node
 Dynamic.wrapBuilt Node
 Each Node
+EachFunc Node
 NewPlaceholder Element
 NewPlaceholder Element.n
 NewPlaceholder NewElement
@@ -691,6 +695,7 @@ TabBar.native Palette.Surface
 TabBar.native Palette.TextMuted
 TabBar.native Scope.Dark
 TabBar.native Scope.Palette
+TabBar.native Scope.ResolveColor
 TabBar.native Theme.Dark
 TabBar.native Theme.Light
 Tree.SetTokens hostColors.any
@@ -1694,12 +1699,16 @@ Tree.layoutOrigin node.nativeParent
 Tree.layoutOrigin node.style
 Tree.layoutRoot Tree
 Tree.layoutRoot Tree.ratio
+Tree.layoutRoot hoistNode.fixed
 Tree.layoutRoot node
 Tree.layoutRoot node.isRoot
 Tree.layoutRoot node.lstyle
 Tree.layoutRoot node.nodeExtra
 Tree.layoutRoot node.ownExtra
+Tree.layoutRoot node.parent
+Tree.layoutRoot node.rtl
 Tree.layoutRoot nodeExtra.fill
+Tree.layoutRoot nodeExtra.hoist
 Tree.markEdgeScrolls Ref.n
 Tree.markEdgeScrolls Tree
 Tree.markEdgeScrolls Tree.edgeBars
@@ -2000,7 +2009,6 @@ Tree.syncFramesWalk node.layoutDirty
 Tree.syncFramesWalk node.nativeParent
 Tree.syncFramesWalk node.owner
 Tree.syncFramesWalk node.parent
-Tree.syncFramesWalk node.rtl
 Tree.syncFramesWalk node.style
 Tree.syncFramesWalk node.synced
 Tree.syncFramesWalk node.text
@@ -2009,7 +2017,6 @@ Tree.syncFramesWalk nodeExtra.follow
 Tree.syncFramesWalk nodeExtra.hosted
 Tree.syncFramesWalk nodeExtra.input
 Tree.syncFramesWalk nodeExtra.scroll
-Tree.syncFramesWalk scrollNode.config
 Tree.syncFramesWalk scrollNode.content
 Tree.trackClassRelations Tree
 Tree.trackClassRelations Tree.relationScopes
@@ -2216,10 +2223,15 @@ node.defaultFlexShrink node.scrollAxes
 node.defaultFlexShrink node.style
 node.defaultFlexShrink nodeExtra.scroll
 node.defaultFlexShrink scrollNode.config
+node.defaultFlexShrink scrollNode.flexContent
 node.flexMainIsRow node
 node.flexMainIsRow node.style
 node.flexMainIsRow nodeExtra.scroll
 node.flexMainIsRow scrollNode.config
+node.insetParent node
+node.insetParent node.isRoot
+node.insetParent node.nativeParent
+node.insetParent node.style
 node.interactionLook PartStates.Disabled
 node.interactionLook node
 node.interactionLook node.color
@@ -2239,6 +2251,7 @@ node.invalidateLayout node.lstate
 node.layoutRounds node
 node.layoutRounds node.lstate
 node.layoutStyle accessoryNode.width
+node.layoutStyle hoistNode.fixed
 node.layoutStyle hoistNode.held
 node.layoutStyle node
 node.layoutStyle node.covered
@@ -2261,6 +2274,11 @@ node.layoutStyle screenNode.titleFills
 node.layoutStyle screenNode.titleLaidWidth
 node.layoutStyle screenNode.view
 node.layoutStyle scrollNode.config
+node.layoutStyle scrollNode.contentGrow
+node.mirrorsContent node
+node.mirrorsContent node.rtl
+node.mirrorsContent nodeExtra.scroll
+node.mirrorsContent scrollNode.config
 node.position node
 node.position node.flatChildren
 node.position node.nativeParent
@@ -2276,6 +2294,15 @@ node.resolveWithoutHoverActive node.states
 node.resolveWithoutHoverActive nodeExtra.part
 node.roundedLayout node
 node.roundedLayout node.lstate
+node.syncContentGrow node
+node.syncContentGrow node.covered
+node.syncContentGrow node.flatChildren
+node.syncContentGrow node.lstyle
+node.syncContentGrow node.style
+node.syncContentGrow nodeExtra.scroll
+node.syncContentGrow scrollNode.config
+node.syncContentGrow scrollNode.contentGrow
+node.syncContentGrow scrollNode.flexContent
 node.textLimits node
 node.textLimits node.style
 node.textLimits node.text
@@ -2533,6 +2560,7 @@ Tree.setImage imageNode.config
 Tree.setImage naturalOf
 Tree.sizeCanvases canvasNode.size
 Tree.syncInputFocusHandlers Tree.selectInputSource
+Tree.takeView takeViewMenu
 Tree.updateLabels nativeNode.component
 Tree.updateLabels nativeNode.props
 Tree.valueDropEvent DragSession.actions

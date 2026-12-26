@@ -53,6 +53,12 @@ cx.SetClipboard(token, core.ClipboardOptions{Sensitive: true, Expire: time.Minut
 ```
 
   iOS 自己让它过期，应用挂起后也有效；其他平台由引擎在应用运行期间清空，无论是应用的哪个窗口复制的。Android 只允许拥有输入焦点的应用检查剪贴板，所以在应用处于后台时到期的内容，会在应用回到前台时清空。再次复制（包括相同文本）会取消之前的过期。Web 没有标记，只在页面已能读取剪贴板时才清空；HarmonyOS 和小程序暂时都不支持。测试用 `App.ClipboardSensitive` 读取标记，`Advance` 越过过期时间后剪贴板为空。
+- `ClipboardOptions.HTML` 把同样内容的带格式版本与文本一起写入，富文本编辑器粘贴前者，纯文本输入框粘贴后者。HarmonyOS、小程序和终端只写入文本：
+
+```go
+cx.SetClipboard("Hello", core.ClipboardOptions{HTML: "<b>Hello</b>"})
+```
+
 - `ClipboardOptions.Done` 告诉应用这次写入的结果：系统会回报的平台（macOS、Windows 和 Web）给出 `ClipboardWritten` 或 `ClipboardFailed`，没有剪贴板的 tvOS 和 watchOS 给出 `ClipboardFailed`，不回报的平台（iOS、Android、Linux、HarmonyOS、小程序和终端）立即给出 `ClipboardRequested`。测试中为 `ClipboardWritten`：
 
 ```go
@@ -120,17 +126,19 @@ if desktop.CanLookUp(cx) {
 
 ## 原生菜单图标
 
-`desktop.MenuItem.Icon` 在应用菜单、程序坞菜单、托盘菜单和弹出菜单中显示图标。单色 SVG 跟随菜单的文字颜色。
+`desktop.MenuItem.Icon` 在应用菜单、程序坞菜单、托盘菜单和弹出菜单中显示图标。单色 SVG 跟随菜单的文字颜色。`desktop.MenuItem.Symbol` 在 macOS 和 iOS 上显示指定的 SF Symbol（符号不可用或在其他平台上时回退到 `Icon`）。
 
 ```go
 desktop.SetApplicationMenu(cx, []desktop.MenuItem{{
 	Label: "文件",
 	Items: []desktop.MenuItem{
-		{Label: "打开文件夹…", Icon: desktop.MenuIcon{SVG: lucide.Folder()}, OnSelect: openFolder},
+		{Label: "打开文件夹…", Symbol: "folder", Icon: desktop.MenuIcon{SVG: lucide.Folder()}, OnSelect: openFolder},
 		{Label: "导出", Icon: desktop.MenuIcon{Data: exportPNG, Template: true}, OnSelect: exportFile},
 	},
 }})
 ```
+
+`desktop/locales` 包按应用的语言提供标准菜单标题（`File`、`Edit`、`View`、`Window`、`Help`、`Services`、`Speech`）。
 
 ## 生命周期与设备
 
@@ -147,7 +155,7 @@ cx.OnQuit(func(ctx context.Context) { saveDraft(ctx) })
 - `desktop.FrontmostApp` 说明哪个应用在最前面，用于桌面宠物和时间记录工具。
 - `cx.Env().DeviceName()` 和 `DeviceModel()` 识别设备。
 - `cx.Env().DisplayServer()` 在 Linux 上按 GDK 的显示返回 `"x11"` 或 `"wayland"`，其他平台为空。
-- `core.NativeRuntime()` 报告界面字体、通用字体匹配、fontconfig 和 HarfBuzz 版本，以及 glycin 等图像解码器的支持格式或关闭原因，供应用做诊断；其它平台暂时没有报告。
+- `core.NativeRuntime()` 报告界面字体、通用字体匹配、fontconfig 和 HarfBuzz 版本，以及 glycin 等图像解码器的支持格式或关闭原因，供应用做诊断。Windows 报告已安装的 WIC 解码器，macOS 和 iOS 报告 ImageIO 能读的格式，Android 报告 `ImageDecoder` 能读的格式，它们都不报告字体；其它平台暂时没有报告。
 - `cx.Env().ThermalState()` 和 `LowPowerMode()` 帮助应用减轻负载。
 
 ## 电池

@@ -157,6 +157,7 @@ const (
 	payloadKeepAwake
 	payloadTaskProgress
 	payloadFilesRequest
+	payloadMediaRequest
 	payloadSaveRequest
 	payloadDirectoriesRequest
 	payloadSharedFile
@@ -170,6 +171,7 @@ const (
 	payloadBytes
 	payloadClipboardItems
 	payloadStrings
+	payloadStringOptional
 	payloadUint32Optional
 	payloadDragSessionConfig
 )
@@ -281,7 +283,7 @@ var itemSpecs = [256]itemSpec{
 	// Service domain: clipboard, pickers, files, alerts, notifications, audio, speech, sensors, etc.
 	ItemAlert:                  {DomainService, payloadAlertConfig},
 	ItemAnnounce:               {DomainService, payloadNone},
-	ItemSetClipboard:           {DomainService, payloadNone},
+	ItemSetClipboard:           {DomainService, payloadStringOptional},
 	ItemReadClipboard:          {DomainService, payloadNone},
 	ItemClearClipboard:         {DomainService, payloadNone},
 	ItemSetClipboardImage:      {DomainService, payloadBytes},
@@ -293,6 +295,7 @@ var itemSpecs = [256]itemSpec{
 	ItemTakePhoto:              {DomainService, payloadPickRequest},
 	ItemScanCode:               {DomainService, payloadScanRequest},
 	ItemPickFiles:              {DomainService, payloadFilesRequest},
+	ItemPickMedia:              {DomainService, payloadMediaRequest},
 	ItemSaveFile:               {DomainService, payloadSaveRequest},
 	ItemSavePreflightAnswer:    {DomainService, payloadUint32Optional},
 	ItemSaveFilePreflight:      {DomainService, payloadSaveRequest},
@@ -657,6 +660,10 @@ func validatePayload(m *MountItem, pk payloadKind) error {
 		if v, ok := p.(*FilesRequest); !ok || v == nil {
 			return payloadMismatch(m.Kind, "*driver.FilesRequest", p)
 		}
+	case payloadMediaRequest:
+		if v, ok := p.(*MediaRequest); !ok || v == nil {
+			return payloadMismatch(m.Kind, "*driver.MediaRequest", p)
+		}
 	case payloadSaveRequest:
 		if v, ok := p.(*SaveRequest); !ok || v == nil {
 			return payloadMismatch(m.Kind, "*driver.SaveRequest", p)
@@ -724,6 +731,12 @@ func validatePayload(m *MountItem, pk payloadKind) error {
 	case payloadStrings:
 		if _, ok := p.([]string); !ok {
 			return payloadMismatch(m.Kind, "[]string", p)
+		}
+	case payloadStringOptional:
+		if p != nil {
+			if _, ok := p.(string); !ok {
+				return payloadMismatch(m.Kind, "nil or string", p)
+			}
 		}
 	case payloadUint32Optional:
 		if p != nil {
@@ -1026,6 +1039,11 @@ func NewScanCodeItem(count uint32, req *ScanRequest) MountItem {
 // NewPickFilesItem builds an ItemPickFiles mount item.
 func NewPickFilesItem(count uint32, req *FilesRequest) MountItem {
 	return MountItem{Kind: ItemPickFiles, Count: count, Payload: req}
+}
+
+// NewPickMediaItem builds an ItemPickMedia mount item.
+func NewPickMediaItem(count uint32, req *MediaRequest) MountItem {
+	return MountItem{Kind: ItemPickMedia, Count: count, Payload: req}
 }
 
 // NewSaveFileItem builds an ItemSaveFile mount item.

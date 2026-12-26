@@ -24,9 +24,11 @@ tvOS und Miniprogramme haben keine Webansicht: `cx.Env().HasWebView()` ist dort 
 ### Berechtigungen und Grenzen
 
 - **Kamera und Mikrofon**: Setze `Media` auf `core.WebCamera`, `core.WebMicrophone` oder beides und deklariere die Berechtigungen in `nsgo.yaml` ([Berechtigungen](permissions.md)). Im Web kann nur eine Seite einer anderen Website aufnehmen, kein HTML, das ohne Ursprung lädt.
+- **Zeigersperre**: Unter macOS, Windows, Linux und im Web kann eine Seite wie im Browser nach einem Klick den Zeiger sperren, etwa für ein Spiel oder einen 3D-Betrachter; Escape gibt ihn frei. Builds für den Mac App Store (`nsgo build -channel store`) und iOS lehnen es ab: WebKit erlaubt es nur über private API, die App Review zurückweisen kann. Auch Androids Webansicht lehnt es ab.
 - **Was eine Seite laden darf**: `Subresources` beschränkt Skripte, Bilder und Anfragen, etwa `&core.WebSubresources{Schemes: []string{"data"}}` für HTML, das du nicht geschrieben hast.
 - **Wohin eine Seite darf**: `AllowNavigation` hält eine Ansicht auf Hosts wie `[]string{"example.com", "*.example.com"}`: ihre Quelle, `Ref.Load` und die Seiten, zu denen sie auf oberster Ebene navigiert. In einem Bereich mit `Access` schränkt es die Hosts ein, die der Bereich gewährt, und erweitert sie nie; eine leere Liste verweigert jede Webseite. HTML verliert eine Basis-URL, die die Liste auslässt, und wo `WebViewCapabilities().FilterNavigation` false ist (im Web), schlägt eine URL-Quelle mit `core.ErrWebRestrictionUnsupported` sicher fehl, außer die Liste ist `"*"`.
 - **Popups**: `OnOpenWindow` erhält Anfragen nach neuen Fenstern; öffne die URL selbst oder ignoriere sie.
+- **Vollbild**: Eine Seite oder ein Frame mit `allow="fullscreen"` kann wie im Browser ein Element im Vollbild zeigen, und `OnFullScreenChange` meldet der App Beginn und Ende. macOS und iOS zeigen das Element in einem eigenen Fenster. Unter Windows und Linux wechselt das Fenster der App ins Vollbild, das Element füllt aber nur die Ansicht; lass die Ansicht daher bis zum Ende das Fenster füllen. Android lehnt es ab ([#5707](https://github.com/nsgo-dev/nsgo/issues/5707)).
 - **Downloads**: `OnDownload` speichert Dateien im Datenordner der App; ohne es werden Downloads abgebrochen.
 - **Ton**: `Muted` schaltet die Seite stumm.
 - **Telefon-Layout**: `Mobile` zeigt eine Seite auf Desktops so, wie ein Telefon es täte.

@@ -88,6 +88,9 @@ type ProgramBinaryAPI = glProgramBinaryAPI
 // ExternalImporter is optionally implemented by EGL hosts supporting DMA-BUF texture imports.
 type ExternalImporter = glExternalImporter
 
+// CUDAInterop registers textures with CUDA and copies CUDA planes into them for hosts whose context a CUDA device drives.
+type CUDAInterop = glCUDAInterop
+
 // Context owns retained OpenGL resources and executes driver.GPUFrame batches.
 type Context = glGPUContext
 
@@ -118,13 +121,14 @@ func (c *glGPUContext) Limits() driver.GPULimits                           { ret
 func (c *glGPUContext) Features() driver.GPUFeatures                       { return c.features }
 func (c *glGPUContext) SetHasDrawIndirect(v bool)                          { c.hasDrawIndirect = v }
 func (c *glGPUContext) SetImporter(imp ExternalImporter)                   { c.importer = imp }
+func (c *glGPUContext) SetCUDA(cu CUDAInterop)                             { c.cuda = cu }
 func (c *glGPUContext) SetDefaultBlobCache(bc driver.GPUPipelineBlobCache) { c.defaultBlobCache = bc }
 
-// ImportedTextureCount reports how many currently live textures hold an imported EGLImage.
+// ImportedTextureCount reports how many currently live textures GPUOpImportTexture opened.
 func (c *glGPUContext) ImportedTextureCount() int {
 	n := 0
 	for _, t := range c.textures {
-		if t.eglImage != 0 {
+		if t.imported {
 			n++
 		}
 	}
@@ -154,6 +158,19 @@ func (c *glGPUContext) ExecuteFrameResolved(frame driver.GPUFrame, drawFBO, reso
 	return outRB, outErr
 }
 
+// RanOutOfMemory reports whether OpenGL ran out of memory at any time so far, in a frame or in what the host allocated itself. c draws nothing from there on, so the host reports the device lost.
+func (c *glGPUContext) RanOutOfMemory() bool { return c.ranOutOfMemory() }
+
+// HasMemory reports whether OpenGL has memory left, by filling a small buffer. A host asks before making a new context's first framebuffer: without any, NVIDIA's driver reports no error for a texture and crashes attaching it (#5489).
+func (c *glGPUContext) HasMemory() bool {
+	buf := c.gl.GenBuffer()
+	c.gl.BindBuffer(gpuGLArrayBuffer, buf)
+	c.gl.BufferData(gpuGLArrayBuffer, len(glZeroBytes), glZeroBytes[:], gpuGLStaticDraw)
+	c.gl.BindBuffer(gpuGLArrayBuffer, 0)
+	c.gl.DeleteBuffer(buf)
+	return !c.ranOutOfMemory()
+}
+
 func (c *glGPUContext) DrainTimings(force bool) [][]driver.GPUPassTiming {
 	return c.drainTimings(force)
 }
@@ -165,8 +182,8 @@ func (c *glGPUContext) DestroyAll() {
 func (m *glSwapchainMSAA) FBO() uint32    { return m.fbo }
 func (m *glSwapchainMSAA) Reset()         { m.reset() }
 func (m *glSwapchainMSAA) Release(gl API) { m.release(gl) }
-func (m *glSwapchainMSAA) Ensure(gl API, width, height int32, samples int, colorFmt, depthFmt driver.GPUTextureFormat) uint32 {
-	return m.ensure(gl, width, height, samples, colorFmt, depthFmt)
+func (m *glSwapchainMSAA) Ensure(c *Context, width, height int32, samples int, colorFmt, depthFmt driver.GPUTextureFormat) uint32 {
+	return m.ensure(c, width, height, samples, colorFmt, depthFmt)
 }
 func (m *glSwapchainMSAA) ResolveTo(gl API, dstFBO uint32, width, height int32) {
 	m.resolveTo(gl, dstFBO, width, height)
@@ -223,7 +240,7 @@ func ProbeCompressionFeatures(exts map[string]bool, major, minor int32, es bool)
 			}
 		}
 		if hasBPTC {
-			formats = append(formats, driver.GPUFormatBC7RGBAUnorm, driver.GPUFormatBC7RGBAUnormSRGB)
+			formats = append(formats, driver.GPUFormatBC6HRGBUfloat, driver.GPUFormatBC6HRGBFloat, driver.GPUFormatBC7RGBAUnorm, driver.GPUFormatBC7RGBAUnormSRGB)
 		}
 		if etc2 {
 			formats = append(formats,

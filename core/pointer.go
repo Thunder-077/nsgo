@@ -38,6 +38,9 @@ type PressEvent struct {
 	// Keyboard is set when the last input was a key, as Return or Space
 	// pressing the focused view: a menu opened so focuses its first item.
 	Keyboard bool
+	// Pointer is the kind of pointing device that caused the press (mouse,
+	// touch, pen, or touchpad); zero when the platform did not report it.
+	Pointer PointerKind
 }
 
 // MouseEvent is where the mouse is over a view, as GPUI's MouseMoveEvent
@@ -194,7 +197,11 @@ type ContextMenuEvent struct {
 	Position     Point
 	PagePosition Point
 	Modifiers    Modifiers
-	declined     *bool
+	// Anchor, when non-empty, is the surface-coordinate box (such as an input's
+	// selected text or field vertical band) that a context menu should open
+	// beside rather than over.
+	Anchor   Bounds
+	declined *bool
 }
 
 // Decline leaves the context menu request unhandled so the next enclosing
@@ -206,7 +213,7 @@ func (e ContextMenuEvent) Decline() {
 }
 
 func pressOf(e driver.Event) PressEvent {
-	return PressEvent{Position: e.Point, PagePosition: e.Page, Modifiers: e.Modifiers, Clicks: max(int(e.Count), 1)}
+	return PressEvent{Position: e.Point, PagePosition: e.Page, Modifiers: e.Modifiers, Clicks: max(int(e.Count), 1), Pointer: e.Pointer}
 }
 
 func mouseOf(e driver.Event) MouseEvent {

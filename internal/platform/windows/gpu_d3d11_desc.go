@@ -54,6 +54,8 @@ const (
 	dxgiFmtBC1UnormSRGB       uint32 = 72
 	dxgiFmtBC3Unorm           uint32 = 77
 	dxgiFmtBC3UnormSRGB       uint32 = 78
+	dxgiFmtBC6HUF16           uint32 = 95
+	dxgiFmtBC6HSF16           uint32 = 96
 	dxgiFmtBC7Unorm           uint32 = 98
 	dxgiFmtBC7UnormSRGB       uint32 = 99
 	dxgiFmtNV12               uint32 = 103
@@ -657,6 +659,10 @@ func d3dTextureFormats(f driver.GPUTextureFormat, sampled bool) (texFmt, srvFmt,
 		return dxgiFmtBC3Unorm, dxgiFmtBC3Unorm, dxgiFmtUnknown, dxgiFmtUnknown
 	case driver.GPUFormatBC3RGBAUnormSRGB:
 		return dxgiFmtBC3UnormSRGB, dxgiFmtBC3UnormSRGB, dxgiFmtUnknown, dxgiFmtUnknown
+	case driver.GPUFormatBC6HRGBUfloat:
+		return dxgiFmtBC6HUF16, dxgiFmtBC6HUF16, dxgiFmtUnknown, dxgiFmtUnknown
+	case driver.GPUFormatBC6HRGBFloat:
+		return dxgiFmtBC6HSF16, dxgiFmtBC6HSF16, dxgiFmtUnknown, dxgiFmtUnknown
 	case driver.GPUFormatBC7RGBAUnorm:
 		return dxgiFmtBC7Unorm, dxgiFmtBC7Unorm, dxgiFmtUnknown, dxgiFmtUnknown
 	case driver.GPUFormatBC7RGBAUnormSRGB:
@@ -1675,6 +1681,12 @@ type d3dFeatureLevelOps interface {
 	FeatureLevel() uint32
 }
 
+// d3dCUDAOps is implemented by d3d11NativeOps (and test fakes) to report whether a CUDA device drives the Direct3D 11 device, so GPUOpImportTexture takes gpu.ExternalCUDA planes, and to release the registered textures closed imports left.
+type d3dCUDAOps interface {
+	SupportsCUDAImport() bool
+	ReleaseCUDAPool()
+}
+
 // d3dNativeOps abstracts the Windows COM calls so d3dGPUController can run identically on real Direct3D 11 (gpu.go) and on pure-Go host unit tests.
 type d3dNativeOps interface {
 	CreateSwapTargets(w, h uint32, cfg driver.GPUViewConfig) (d3dReleaser, uint32, error)
@@ -1690,7 +1702,7 @@ type d3dNativeOps interface {
 	ExecuteComputePass(pass driver.GPUPass, lookup *d3dPassLookup) (hr uint32, err error)
 	ReadTexture(swap d3dReleaser, swapW, swapH uint32, tex *d3dTrackedTexture, region driver.GPUTextureRegion, surface bool) ([]byte, uint32, error)
 	ReadBuffer(buf *d3dTrackedBuffer, offset, size uint64) ([]byte, uint32, error)
-	// ImportTexture opens a shared texture's plane and returns its handle and the shared texture's descriptor.
+	// ImportTexture opens a shared texture's plane, or copies a CUDA plane into a texture of its own, and returns its handle and the texture's descriptor.
 	ImportTexture(desc driver.GPUExternalTextureDesc) (d3dReleaser, d3d11Texture2DDesc, uint32, error)
 	// EndImportBatch drops per-submit shared-handle cache entries without releasing opened textures, so an NT handle closed and recycled by Windows in a later Submit opens the new resource.
 	EndImportBatch()
@@ -1935,6 +1947,9 @@ func (c *d3dGPUController) MountOrResize(pw, ph uint32) bool {
 		if fo, ok := c.ops.(d3dFormatOps); ok {
 			feats.FormatUsages = d3dFormatUsages(fo)
 		}
+		if cu, ok := c.ops.(d3dCUDAOps); ok {
+			feats.ImportCUDA = cu.SupportsCUDAImport()
+		}
 		if ts, ok := c.ops.(d3dTimestampOps); ok && ts.SupportsTimestampQueries() {
 			c.timestampQueries = true
 			feats.TimestampQueries = true
@@ -2027,6 +2042,9 @@ func (c *d3dGPUController) releaseResourcesOnly() {
 			t.handle.Release()
 		}
 		delete(c.textures, id)
+	}
+	if cu, ok := c.ops.(d3dCUDAOps); ok {
+		cu.ReleaseCUDAPool()
 	}
 	for id, b := range c.buffers {
 		if b.handle != nil {

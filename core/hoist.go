@@ -32,6 +32,8 @@ type hoistNode struct {
 	shown           bool
 	dismissReported bool
 	owners          []*Scope
+	// focusing is set from a modal showing until focusModal gives it the focus.
+	focusing bool
 	// anchorBounds is an overlay's AnchorBounds, in the surface.
 	anchorBounds *Bounds
 	anchorSample *overlayAnchorSample
@@ -389,6 +391,9 @@ func (t *Tree) placeFrames() {
 func (t *Tree) hoist(n *node, h *hoistNode) {
 	h.host = t.hostOf(n)
 	n.ownExtra().hoist = h
+	if h.modal != nil || h.topmost() {
+		t.backPlaces = nil
+	}
 	t.invalidatePageOrigins()
 	addHosted(h.host, n)
 	t.addFrame(h.host)
@@ -525,6 +530,7 @@ func (t *Tree) mountModal(cx *Scope, parent *node, m Modal) {
 	t.hoist(n, &hoistNode{modal: &spec, reported: NewSignal[*modalSize](cx, nil), owners: owners})
 	// What it covers leaves the keymap (keyActive).
 	t.keysChanged = true
+	t.backPlaces = nil
 	t.setClasses(n, m.Class)
 	t.bindStyle(cx, n, m.Style, m.StyleFunc)
 	role := m.Role
@@ -590,9 +596,9 @@ func (t *Tree) placeHoisted(host *node) {
 			t.setFrame(n, Bounds{Origin: Point{Y: top}, Size: size})
 		} else if n.hoist.fixed {
 			t.layoutRoot(n, size, false)
+			// Layout sized and placed it in the host, as an absolute child of it (layoutStyle).
 			l := n.roundedLayout()
-			box := Size{Width: Points(l.Size.Width), Height: Points(l.Size.Height)}
-			t.setFrame(n, Bounds{Origin: t.onPixel(insetOrigin(n.style, box, size, n.rtl)), Size: box})
+			t.setFrame(n, Bounds{Origin: Point{X: Points(l.Location.X), Y: Points(l.Location.Y)}, Size: Size{Width: Points(l.Size.Width), Height: Points(l.Size.Height)}})
 		} else if t.overlayOps != nil {
 			t.overlayOps.placeOverlay(t, n, host, size)
 		}
@@ -600,8 +606,12 @@ func (t *Tree) placeHoisted(host *node) {
 		// hides it only through the core; so does a sheet swiped away.
 		if hidden := hiddenIn(n) || n.hoist.dismissed; hidden != n.hidden {
 			n.hidden = hidden
+			t.backPlaces = nil
 			if n.kind == driver.KindModal {
 				t.keysChanged = true
+				if !hidden {
+					t.focusModal(n)
+				}
 			}
 			t.mark(n)
 			if !hidden && !n.created {
@@ -680,6 +690,10 @@ func (t *Tree) modalEvent(n *node, ev driver.Event) {
 	}
 	if ev.Finished && !h.dismissed {
 		h.dismissed = true
+		t.backPlaces = nil
+		if n.kind == driver.KindModal {
+			t.keysChanged = true
+		}
 		t.relayout(n)
 	}
 	if f := h.modal.OnRequestClose; f != nil {
@@ -775,16 +789,27 @@ func (t *Tree) placeOverlay(n *node, host *node, hostSize Size) {
 		}
 		origin = t.onPixel(origin)
 	} else {
-		safe := t.root.Env().safe.GetUntracked()
-		switch {
-		case host.kind == driver.KindModal || host != t.view && t.modalHost(host).kind == driver.KindModal:
-			safe = Edges{}
-		case host != t.view:
-			// A frame keeps clear of the part of the safe area it covers.
+		env := t.root.Env()
+		safe := env.safe.GetUntracked()
+		keyboard := max(env.keyboard.GetUntracked(), 0)
+		// The keyboard and bottom safe inset both start at the surface edge.
+		safe.Bottom = max(safe.Bottom, keyboard)
+		if host != t.view {
 			hb := t.surfaceBounds(host)
-			safe = Edges{Top: max(safe.Top-hb.Origin.Y, 0), Left: max(safe.Left-hb.Origin.X, 0),
-				Bottom: max(safe.Bottom-(t.size.Height-hb.Origin.Y-hb.Size.Height), 0),
-				Right:  max(safe.Right-(t.size.Width-hb.Origin.X-hb.Size.Width), 0)}
+			if sample := n.hoist.anchorSample; sample != nil {
+				hb.Origin.Y += sample.hostShift.Y
+			}
+			// A modal handles its own safe area. Only count keyboard overlap there.
+			if t.modalHost(host) != t.view {
+				safe = Edges{}
+				if keyboard > 0 {
+					safe.Bottom = max(hb.Origin.Y+h-(t.size.Height-keyboard), 0)
+				}
+			} else {
+				safe = Edges{Top: max(safe.Top-hb.Origin.Y, 0), Left: max(safe.Left-hb.Origin.X, 0),
+					Bottom: max(hb.Origin.Y+h-(t.size.Height-safe.Bottom), 0),
+					Right:  max(safe.Right-(t.size.Width-hb.Origin.X-hb.Size.Width), 0)}
+			}
 		}
 		area := Bounds{
 			Origin: Point{X: safe.Left + o.Margin, Y: safe.Top + o.Margin},
@@ -1278,27 +1303,25 @@ func place(anchor Bounds, size Size, area Bounds, side Placement, align Align, o
 
 // back routes Escape or back: the root view's Topmost overlay listening for cancel, else the topmost overlay listening for cancel, in the topmost modal or the root view and then in the frames there, else the topmost modal, else the innermost stack that can pop. A confined owner's overlay listens only while the focus is within that owner (Scope.Confine).
 func (t *Tree) back() {
-	if o := t.topmostCancel(t.view); o != nil {
-		t.within(o.owner, o.h.cancel)
-		return
-	}
-	host := t.view
-	for {
-		top := topModal(host)
-		if top == nil {
-			break
-		}
-		host = top
-	}
-	if o := t.topOverlay(host); o != nil {
-		t.within(o.owner, o.h.cancel)
-		return
-	}
-	if o := t.framedCancel(host); o != nil {
+	host, o := t.takesBack()
+	if o != nil {
 		t.within(o.owner, o.h.cancel)
 		return
 	}
 	if host.kind == driver.KindModal {
+		if len(t.backs) > 0 {
+			places := t.keyPlaces()
+			for _, b := range slices.Backward(t.backs) {
+				if b.owner.Disposed() || !places.shows(b.owner, false) || !t.focusWithin(b.within) || !t.backTakes(b) {
+					continue
+				}
+				taken := false
+				t.within(b.owner, func() { taken = b.fn() })
+				if taken {
+					return
+				}
+			}
+		}
 		if t.nav != nil {
 			if stack := t.nav.innerStack(t, host); stack != nil && t.pop(stack) {
 				return
@@ -1340,32 +1363,70 @@ func (t *Tree) back() {
 // is open; blocked is true when an overlay listening for cancel takes back
 // ahead of modals, back handlers and stacks.
 func (t *Tree) backHost() (host *node, blocked bool) {
-	if t.topmostCancel(t.view) != nil {
-		return nil, true
-	}
-	host = t.view
-	for top := topModal(host); top != nil; top = topModal(host) {
-		host = top
-	}
-	if t.topOverlay(host) != nil || t.framedCancel(host) != nil {
+	host, overlay := t.takesBack()
+	if overlay != nil {
 		return nil, true
 	}
 	return host, false
 }
 
+// takesBack returns the overlay that hears back first, if any, else the
+// deepest modal shown, or t.view when none is.
+func (t *Tree) takesBack() (host, overlay *node) {
+	if o := t.topmostCancel(t.view); o != nil {
+		return nil, o
+	}
+	host = t.view
+	for top := topModal(host); top != nil; top = topModal(host) {
+		if o := t.cancelAbove(top); o != nil {
+			return nil, o
+		}
+		host = top
+	}
+	if o := t.topOverlay(host); o != nil {
+		return nil, o
+	}
+	return host, t.framedCancel(host)
+}
+
+// cancelAbove returns the last overlay above modal m in its host that listens for cancel, as a sheet the page opens over a dialog does. One that takes no pointer, as the layer toasts hear Escape by, leaves back to the modal.
+func (t *Tree) cancelAbove(m *node) *node {
+	for _, n := range slices.Backward(m.hoist.host.hosted) {
+		if n == m {
+			break
+		}
+		if n.props.PointerEvents != PointerEventsNone && aboveModal(n, m) && t.listensForCancel(n) {
+			return n
+		}
+	}
+	return nil
+}
+
+// aboveModal reports whether hoisted view n shows above modal m of the same host: it came after it, as Topmost overlays always do, and the platform does not present m itself, over all its host holds.
+func aboveModal(n, m *node) bool {
+	if n.hoist == nil || n.hoist.host != m.hoist.host || n.kind == driver.KindModal {
+		return false
+	}
+	return n.hoist.topmost() || m.hoist.reported.GetUntracked() == nil &&
+		slices.Index(n.hoist.host.hosted, n) > slices.Index(m.hoist.host.hosted, m)
+}
+
 // activeBackHandler returns the single Scope.OnBackPress handler that currently
-// owns back, or nil when an overlay, modal or nothing in t.backs takes back.
+// owns back, or nil when an overlay or nothing in t.backs takes back. When a
+// modal is open, only handlers inside the topmost modal (not covered by it)
+// are eligible.
 func (t *Tree) activeBackHandler() *backHandler {
 	host, blocked := t.backHost()
-	if blocked || host.kind == driver.KindModal {
+	if blocked {
 		return nil
 	}
 	if len(t.backs) == 0 {
 		return nil
 	}
+	overModals := host.kind != driver.KindModal
 	places := t.keyPlaces()
 	for _, b := range slices.Backward(t.backs) {
-		if !b.owner.Disposed() && places.shows(b.owner, true) && t.focusWithin(b.within) && t.backTakes(b) {
+		if !b.owner.Disposed() && places.shows(b.owner, overModals) && t.focusWithin(b.within) && t.backTakes(b) {
 			return b
 		}
 	}
@@ -1398,44 +1459,55 @@ func clampBackProgress(v float32) float32 {
 // (Phase == GestureBegan), that handler owns the gesture and receives
 // BackGestureStart while no built-in preview animates. A handler whose
 // BackOptions.Takes says no is passed over, as its fn would be.
-func (t *Tree) backPreview(ev driver.Event) (moving, uncovered, scrim driver.NodeID) {
+func (t *Tree) backPreview(ev driver.Event) (moving, uncovered, scrim, modal driver.NodeID) {
 	if t.backProgress != nil {
 		t.cancelBackProgress()
 	}
-	host, blocked := t.backHost()
-	if blocked {
-		return 0, 0, 0
+	if ov := t.topmostCancel(t.view); ov != nil {
+		return 0, 0, 0, ov.id
 	}
-	if host.kind != driver.KindModal {
-		if b := t.activeBackHandler(); b != nil {
-			if b.onProgress != nil && ev.Phase == driver.GestureBegan {
-				edge := backEdgeFromIndex(ev.Index)
-				progress := clampBackProgress(ev.Value)
-				t.backProgress = b
-				t.backEdge = edge
-				t.within(b.owner, func() {
-					b.onProgress(BackProgress{Edge: edge, Progress: progress, Phase: BackGestureStart})
-				})
-				return 0, 0, 0
-			}
-			return t.handlerPreview(b)
+	host := t.view
+	for top := topModal(host); top != nil; top = topModal(host) {
+		host = top
+	}
+	if ov := t.topOverlay(host); ov != nil {
+		return 0, 0, 0, ov.id
+	}
+	if ov := t.framedCancel(host); ov != nil {
+		return 0, 0, 0, ov.id
+	}
+	if b := t.activeBackHandler(); b != nil {
+		if b.onProgress != nil && ev.Phase == driver.GestureBegan {
+			edge := backEdgeFromIndex(ev.Index)
+			progress := clampBackProgress(ev.Value)
+			t.backProgress = b
+			t.backEdge = edge
+			t.within(b.owner, func() {
+				b.onProgress(BackProgress{Edge: edge, Progress: progress, Phase: BackGestureStart})
+			})
+			return 0, 0, 0, 0
 		}
+		m, u, sc := t.handlerPreview(b)
+		return m, u, sc, 0
 	}
 	var stack *node
 	if t.nav != nil {
 		stack = t.nav.innerStack(t, host)
 	}
 	if stack == nil {
-		return 0, 0, 0
+		if host.kind == driver.KindModal {
+			return 0, 0, 0, host.id
+		}
+		return 0, 0, 0, 0
 	}
 	screens := stack.screens()
 	top := screens[len(screens)-1]
 	if s := top.screen.screen; s.NoPopOnBack || s.NoPopOnSwipe {
-		return 0, 0, 0
+		return 0, 0, 0, 0
 	}
 	t.beginPageGesture(top)
 	t.peek(stack, screens[len(screens)-2])
-	return top.id, 0, 0
+	return top.id, 0, 0, 0
 }
 
 // backProgressed delivers one predictive back progress move to the owning

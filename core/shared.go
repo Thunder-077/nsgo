@@ -251,7 +251,7 @@ type (
 	CompressedFormat = driver.CompressedFormat
 	// CompressedLevel holds one mipmap level of a CompressedImage.
 	CompressedLevel = driver.CompressedLevel
-	// CompressedImage holds a GPU block-compressed 2D texture (BC1/BC3/BC7, ETC2, or ASTC 4x4) for ImageSource.Compressed.
+	// CompressedImage holds a GPU block-compressed 2D texture (BC1/BC3/BC6H/BC7, ETC2, or ASTC 4x4) for ImageSource.Compressed.
 	CompressedImage = driver.CompressedImage
 	// ImageSource is where an image comes from: a URI (https, file path, file:, data:), optional HTTP request Headers for remote URIs, bytes, such as a file embedded with go:embed (including KTX2), a GPU block-compressed texture (Compressed), pixels the app draws (Pixels and Version), or a retained offscreen canvas drawing (Offscreen).
 	ImageSource = driver.ImageSource
@@ -349,6 +349,11 @@ type (
 	// its pan, so it can share touches with the scroll views around it, as
 	// react-native-gesture-handler's offsets do.
 	PanActivation = driver.PanActivation
+	// WheelActivation restricts which wheel or touchpad scroll gestures a
+	// view's OnWheel claims before enclosing scroll views (View.WheelActivation).
+	WheelActivation = driver.WheelActivation
+	// WheelSource selects which scroll input devices a view's OnWheel considers.
+	WheelSource = driver.WheelSource
 	// PasteBehavior says whether an input inserts the text the user pastes.
 	PasteBehavior = driver.PasteBehavior
 	// WebDownload is a download of a web view, which OnDownload follows.
@@ -666,6 +671,12 @@ const (
 )
 
 const (
+	WheelAny      = driver.WheelAny
+	WheelNotches  = driver.WheelNotches
+	WheelTouchpad = driver.WheelTouchpad
+)
+
+const (
 	MenuBarShown    = driver.MenuBarShown
 	MenuBarAutoHide = driver.MenuBarAutoHide
 )
@@ -957,6 +968,11 @@ const (
 	RoleColumnHeader = driver.RoleColumnHeader
 	RoleRowHeader    = driver.RoleRowHeader
 	RoleCell         = driver.RoleCell
+	// RoleTabPanel is the content a RoleTab shows; a tab that lists it in Controls names it unless it has a Label or LabelledBy of its own.
+	RoleTabPanel = driver.RoleTabPanel
+	// RoleList holds RoleListItems, which screen readers announce with their count; unlike RoleListbox, its items are not picked.
+	RoleList     = driver.RoleList
+	RoleListItem = driver.RoleListItem
 )
 
 const (

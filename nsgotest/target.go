@@ -175,7 +175,7 @@ func (t *target) syncAnswers() {
 	t.mu.Unlock()
 }
 
-// take reports whether the test answers it, a permission request, a notification to show or a URL to open of the surface numbered surface, in the platform's place (testhost.Options.Answer), keeping dispatch for the model to answer it with as it applies the batch. It runs on the engine's goroutine.
+// take reports whether the test answers it, a permission request, a notification to show, or a URL or file to open, reveal or trash of the surface numbered surface, in the platform's place (testhost.Options.Answer), keeping dispatch for the model to answer it with as it applies the batch. It runs on the engine's goroutine.
 func (t *target) take(surface uint32, it *driver.MountItem, dispatch func(driver.Event)) bool {
 	p := core.PermissionNotifications
 	if it.Kind == driver.ItemPermission {
@@ -183,9 +183,13 @@ func (t *target) take(surface uint32, it *driver.MountItem, dispatch func(driver
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	// The test answers every URL (App.OpenURL), so none reaches the browser of whoever runs it.
-	if it.Kind != driver.ItemOpenURL && !t.answered[p] {
-		return false
+	switch it.Kind {
+	case driver.ItemOpenURL, driver.ItemOpenFile, driver.ItemRevealFile, driver.ItemTrashFile:
+		// The test answers every one (App.OpenURL, OpenFile, RevealFile and TrashFile), so none reaches the browser, the apps or the Trash of whoever runs it.
+	default:
+		if !t.answered[p] {
+			return false
+		}
 	}
 	if t.taken == nil {
 		t.taken = map[takenRequest]func(driver.Event){}
@@ -433,6 +437,15 @@ func (a *App) targetOptions(t *target) testhost.Options {
 			done(files)
 		})
 	}
+	pickMedia := func(r driver.MediaRequest, done func([]driver.File)) {
+		a.PostTest(func() {
+			var files []driver.File
+			if a.PickMedia != nil {
+				files = a.PickMedia(mediaPick(r))
+			}
+			done(files)
+		})
+	}
 	pickDirectories := func(r driver.DirectoriesRequest, done func([]driver.Directory)) {
 		a.PostTest(func() {
 			var dirs []driver.Directory
@@ -488,6 +501,7 @@ func (a *App) targetOptions(t *target) testhost.Options {
 		FrameRate:       t.observeFrameRate,
 		PickImages:      pickImages,
 		PickFiles:       pickFiles,
+		PickMedia:       pickMedia,
 		PickDirectories: pickDirectories,
 		SaveFile:        saveFile,
 		TakePhoto:       takePhoto,
@@ -728,6 +742,7 @@ func (t *target) settle() {
 }
 
 func (t *target) settleUntil(deadline time.Time) {
+	defer t.placeHeaderViews()
 	if t.owner != nil {
 		t.owner.settleUntil(deadline)
 		t.quiet = t.owner.quiet
@@ -793,6 +808,45 @@ func (t *target) settleUntil(deadline time.Time) {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// placeHeaderViews reads where the platform's bars have the screens' header views, whose own frames start at 0, 0.
+func (t *target) placeHeaderViews() {
+	s, ok := t.surface.(testhost.PlacedViewsSurface)
+	if !ok {
+		return
+	}
+	var ids []driver.NodeID
+	for _, v := range t.a.views {
+		for _, id := range v.headerViews() {
+			if id != 0 && t.a.views[id] != nil {
+				ids = append(ids, id)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	places, err := s.PlacedViews(ids)
+	for _, id := range ids {
+		at, shown := places[id]
+		t.a.views[id].barPlace = &barPlace{at: at, shown: shown, err: err}
+	}
+}
+
+// inBar fails the step when v is in a header view that the platform's bar does not show, where input meant for it would reach something else.
+func (a *App) inBar(v *View) {
+	a.t.Helper()
+	for v.Parent != nil {
+		v = v.Parent
+	}
+	switch p := v.barPlace; {
+	case p == nil || p.shown:
+	case p.err != nil:
+		a.failWithDumpf("nsgotest: %s: finding the view in the screen's header: %v", a.stepName, p.err)
+	default:
+		a.failWithDumpf("nsgotest: %s: the screen's header does not show the view", a.stepName)
 	}
 }
 
@@ -967,8 +1021,34 @@ func (t *target) prepareKeyboard() {
 // gesture at a time. It returns where v's middle is then.
 func (t *target) reveal(v *View) driver.Point {
 	t.a.t.Helper()
-	for range 30 {
+	return t.revealPoint(v, func() driver.Point {
 		_, at := v.center()
+		return at
+	})
+}
+
+// revealNamed reveals the characters selector names in text view v, whose spans take presses of their own, as reveal does v. It reveals the middle of v when selector names no characters or the layout cannot place them.
+func (t *target) revealNamed(v *View, selector string) driver.Point {
+	t.a.t.Helper()
+	if v.Kind == KindText && len(v.Spans) > 0 {
+		if i, ok := t.a.charsAt(selector, v); ok {
+			if _, ok := v.charPoint(i); ok {
+				return t.revealPoint(v, func() driver.Point {
+					local, _ := v.charPoint(i)
+					return v.pagePoint(local)
+				})
+			}
+		}
+	}
+	return t.reveal(v)
+}
+
+// revealPoint scrolls the surface point of v that point returns into view, and returns where it is then.
+func (t *target) revealPoint(v *View, point func() driver.Point) driver.Point {
+	t.a.t.Helper()
+	t.a.inBar(v)
+	for range 30 {
+		at := point()
 		var hider *View
 		var box driver.Bounds
 		for p := v.Parent; p != nil; p = p.Parent {
@@ -1001,8 +1081,7 @@ func (t *target) reveal(v *View) driver.Point {
 		t.check(t.surface.Scroll(mid, d))
 		t.settle()
 	}
-	_, at := v.center()
-	return at
+	return point()
 }
 
 func (t *target) storage() core.Storage { return t.a.root.Storage() }

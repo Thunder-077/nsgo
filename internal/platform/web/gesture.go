@@ -37,9 +37,10 @@ type pointer struct {
 	startX           float64
 	startY           float64
 	samples          []sample
-	pan              *view // the view it may pan
-	panState         int   // as PanActivation.Decide: 1 active, -1 failed
-	pinch            *view // the view two touches with it would pinch
+	pan              *view   // the view it may pan
+	panScrolls       []*view // scroll views strictly inside pan for touch drags
+	panState         int     // as PanActivation.Decide: 1 active, -1 failed
+	pinch            *view   // the view two touches with it would pinch
 	started, now     float64
 }
 
@@ -91,14 +92,15 @@ type gestures struct {
 	answer   *wheelLatch // the answer a touchpad's scroll follows
 }
 
-// listenGestures follows the host's pointers for gestures. Wheel and
+// listenGestures follows the pointers that go down on the host for gestures. Wheel and
 // touchmove listeners are not passive, so they can keep the page from
 // zooming or scrolling under a gesture.
 func (s *surface) listenGestures(ls *listeners) {
 	ls.on(s.host, "pointerdown", s.gestureDown)
-	ls.on(s.host, "pointermove", s.gestureMove)
-	ls.on(s.host, "pointerup", func(e js.Value) { s.gestureUp(e, false) })
-	ls.on(s.host, "pointercancel", func(e js.Value) { s.gestureUp(e, true) })
+	// A pointer that went down on the host is followed wherever it goes.
+	ls.on(js.Global(), "pointermove", s.gestureMove)
+	ls.on(js.Global(), "pointerup", func(e js.Value) { s.gestureUp(e, false) })
+	ls.on(js.Global(), "pointercancel", func(e js.Value) { s.gestureUp(e, true) })
 	active := map[string]any{"passive": false}
 	listen := func(target js.Value, name string, fn func(js.Value)) {
 		ls.addOptions(target, name, active, fn)
@@ -153,6 +155,53 @@ func (s *surface) gestureView(el js.Value, kinds ...driver.EventKind) *view {
 	return nil
 }
 
+// innerScrolls returns scroll views strictly between el and ancestor host.
+func (s *surface) innerScrolls(el js.Value, host *view) []*view {
+	var out []*view
+	for ; el.Truthy() && !el.Equal(s.host) && !el.Equal(host.el); el = el.Get("parentElement") {
+		if v := s.viewOf(el); v != nil && v.kind == driver.KindScroll {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// scrollTakes reports whether any scroll view in scrolls can scroll for a
+// touch drag translated by (dx, dy).
+func (s *surface) scrollTakes(scrolls []*view, dx, dy float64) bool {
+	if len(scrolls) == 0 {
+		return false
+	}
+	bounds := make([]scrollBounds, 0, len(scrolls))
+	for _, v := range scrolls {
+		if s.view(v.id) != v || v.sc == nil {
+			continue
+		}
+		el := v.el
+		maxX := max(el.Get("scrollWidth").Float()-el.Get("clientWidth").Float(), 0)
+		maxY := max(el.Get("scrollHeight").Float()-el.Get("clientHeight").Float(), 0)
+		bounds = append(bounds, scrollBounds{
+			enabled:    !v.sc.config.Behavior.NoScroll,
+			horizontal: v.sc.config.Horizontal,
+			zooms:      v.sc.config.Zooms(),
+			scrollLeft: el.Get("scrollLeft").Float(),
+			scrollTop:  el.Get("scrollTop").Float(),
+			maxX:       maxX,
+			maxY:       maxY,
+		})
+	}
+	return scrollTakes(bounds, dx, dy)
+}
+
+// followsDrag reports whether a drag of the mouse from el is a view's to
+// follow, not the browser's to start with what is selected there, as Firefox
+// does with a selection over the page that holds no text, and takes the
+// pointer away.
+func (s *surface) followsDrag(el js.Value) bool {
+	v := s.gestureView(el, driver.EventPan, driver.EventTouch)
+	return v != nil && !v.area && !editing(el) && s.documentLink(el) == nil
+}
+
 func (s *surface) pointerOf(id int) *pointer {
 	for _, p := range s.gestures.pointers {
 		if p.id == id {
@@ -191,6 +240,9 @@ func (s *surface) gestureDown(e js.Value) {
 	if !editing(target) && len(g.pointers) == 0 {
 		if v := s.gestureView(target, driver.EventPan); v != nil && (s.touch.blocked == 0 || v.id == s.touch.blocked) {
 			p.pan = v
+			if p.kind == driver.PointerTouch {
+				p.panScrolls = s.innerScrolls(target, v)
+			}
 		}
 	}
 	p.pinch = s.gestureView(target, driver.EventPinch, driver.EventRotation)
@@ -229,6 +281,9 @@ func (s *surface) gestureMove(e js.Value) {
 	d := driver.Point{X: driver.Points(p.x - p.startX), Y: driver.Points(p.y - p.startY)}
 	if p.panState == 0 {
 		p.panState = v.panActivation.Decide(d)
+		if p.panState > 0 && s.scrollTakes(p.panScrolls, float64(d.X), float64(d.Y)) {
+			p.panState = -1
+		}
 		if p.panState <= 0 {
 			return
 		}
@@ -299,21 +354,6 @@ func removePointer(ps []*pointer, p *pointer) []*pointer {
 	}
 	clear(ps[len(out):])
 	return out
-}
-
-// takePress cancels the press of pointer id: its view is told the
-// pointer went up, and no press follows.
-func (s *surface) takePress(id int) {
-	pr := &s.press
-	if !pr.active || pr.pointer != id {
-		return
-	}
-	s.stopLongPress()
-	pr.cancel = true
-	if pr.view != nil && !pr.done {
-		pr.done = true
-		s.pressed(pr.view, driver.EventPressUp)
-	}
 }
 
 func (p *pointer) readScreen(e js.Value) {
@@ -527,10 +567,16 @@ func (v *view) touchAction() string {
 		}
 		return "none"
 	}
-	if m.Has(driver.EventTouch) {
+	if v.takesTouches() {
 		return "none"
 	}
 	return ""
+}
+
+// takesTouches reports whether v handles touches rather than only watching
+// them.
+func (v *view) takesTouches() bool {
+	return v.events.Has(driver.EventTouch) && !v.viewProps().TouchPassive
 }
 
 // hasGestures reports whether v follows a pan, pinch or rotation.

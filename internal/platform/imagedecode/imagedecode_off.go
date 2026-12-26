@@ -16,7 +16,7 @@ const (
 	MaxBytes           = 4 << 20
 	MaxSide            = 4096
 	MaxPixels          = 16 << 20
-	MaxBitmapPixels    = 1 << 26
+	MaxBitmapPixels    = 12032 * 9024
 	Oversample         = 2
 	MaxOversampledSide = 1600
 	MaxFrames          = 600
@@ -75,6 +75,8 @@ func ParseWebPFrame([]byte) (WebPFrame, error)                { return WebPFrame
 func LimitGIF([]byte, bool) ([]byte, error)                   { return nil, ErrFormat }
 func FrameDelay(d time.Duration) time.Duration                { return d }
 func AnimationOutputSize(w, h, keep int) (int, int)           { return w, h }
+
+func MIMETypes() []string { return nil }
 
 func Sniff([]byte) Format                                            { return Unknown }
 func Plays([]byte) int                                               { return 0 }

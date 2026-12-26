@@ -5,6 +5,7 @@ package linux
 import (
 	"bytes"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -59,6 +60,7 @@ var (
 	gtkFileFilterNew                          func() uintptr
 	gtkFileFilterSetName                      func(filter uintptr, name *byte)
 	gtkFileFilterAddSuffix                    func(filter uintptr, suffix *byte)
+	gtkFileFilterAddPattern                   func(filter uintptr, pattern *byte)
 	gtkFileFilterAddMIMEType                  func(filter uintptr, mime *byte)
 	gtkFileDialogSetInitialName               func(dialog uintptr, name *byte)
 	gtkFileDialogSave                         func(dialog, parent, cancellable, callback, data uintptr)
@@ -75,6 +77,8 @@ var (
 	gtkPopoverPopdown                         func(popover uintptr)
 	gObjectSetBool                            func(object uintptr, name *byte, value int32, end uintptr)
 	gtkGetMinorVersion                        func() uint32
+	gtkWindowGetToplevels                     func() uintptr
+	gtkWindowGetTransientFor                  func(uintptr) uintptr
 	cbAsync, cbPopoverClosed                  uintptr
 
 	// asyncs are the callbacks of the asynchronous calls in flight, by
@@ -90,6 +94,8 @@ func bindSystem() {
 	purego.RegisterLibFunc(&gListModelGetItem, gioLib, "g_list_model_get_item")
 	purego.RegisterLibFunc(&gObjectSetBool, gobjectLib, "g_object_set")
 	gtk(&gtkGetMinorVersion, "gtk_get_minor_version")
+	gtk(&gtkWindowGetToplevels, "gtk_window_get_toplevels")
+	gtk(&gtkWindowGetTransientFor, "gtk_window_get_transient_for")
 	gtk(&gdkTextureNewFromBytes, "gdk_texture_new_from_bytes")
 	gtk(&gdkClipboardSetTexture, "gdk_clipboard_set_texture")
 	gtk(&gdkClipboardGetContent, "gdk_clipboard_get_content")
@@ -120,6 +126,7 @@ func bindSystem() {
 	gtk(&gtkFileFilterNew, "gtk_file_filter_new")
 	gtk(&gtkFileFilterSetName, "gtk_file_filter_set_name")
 	gtk(&gtkFileFilterAddSuffix, "gtk_file_filter_add_suffix")
+	gtk(&gtkFileFilterAddPattern, "gtk_file_filter_add_pattern")
 	gtk(&gtkFileFilterAddMIMEType, "gtk_file_filter_add_mime_type")
 	gtk(&gtkFileDialogSetInitialName, "gtk_file_dialog_set_initial_name")
 	gtk(&gtkFileDialogSave, "gtk_file_dialog_save")
@@ -309,7 +316,7 @@ func (w *window) launchURI(u string, answer func(ok bool)) {
 		answer(false)
 		return
 	}
-	gtkURILauncherLaunch(launcher, w.toplevel(), 0, cbAsync, async(func(source, result uintptr) {
+	gtkURILauncherLaunch(launcher, w.launchParent(), 0, cbAsync, async(func(source, result uintptr) {
 		ok := gtkURILauncherLaunchFinish(source, result, 0) != 0
 		gObjectUnref(source)
 		if !w.closing.Load() {
@@ -329,7 +336,7 @@ func (w *window) openFile(f driver.SharedFile, id uint32) {
 		w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Text: "GTK could not open " + f.Path})
 		return
 	}
-	gtkFileLauncherLaunch(launcher, w.toplevel(), 0, cbAsync, async(func(source, result uintptr) {
+	gtkFileLauncherLaunch(launcher, w.launchParent(), 0, cbAsync, async(func(source, result uintptr) {
 		var gerr uintptr
 		ev := driver.Event{Kind: driver.EventFiles, Count: id}
 		ev.Finished = gtkFileLauncherLaunchFinish(source, result, uintptr(unsafe.Pointer(&gerr))) != 0
@@ -361,7 +368,7 @@ func (w *window) revealFile(f driver.SharedFile, id uint32) {
 		w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Text: "GTK could not reveal " + f.Path})
 		return
 	}
-	gtkFileLauncherOpenContainingFolder(launcher, w.toplevel(), 0, cbAsync, async(func(source, result uintptr) {
+	gtkFileLauncherOpenContainingFolder(launcher, w.launchParent(), 0, cbAsync, async(func(source, result uintptr) {
 		var gerr uintptr
 		ev := driver.Event{Kind: driver.EventFiles, Count: id}
 		ev.Finished = gtkFileLauncherOpenContainingFolderFinish(source, result, uintptr(unsafe.Pointer(&gerr))) != 0
@@ -435,6 +442,18 @@ func (w *window) showPickImages(r driver.PickRequest, id uint32) {
 	})
 }
 
+// pickMedia shows GtkFileDialog for the media r asks for and answers with
+// their paths.
+func (w *window) pickMedia(r driver.MediaRequest, id uint32) {
+	if t := w.opts.test; t != nil && t.options.PickMedia != nil {
+		t.options.PickMedia(r, func(files []driver.File) {
+			w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Data: files})
+		})
+		return
+	}
+	w.pickFiles(r.FilesRequest(), id)
+}
+
 // pickFiles shows GtkFileDialog for the files r offers and answers with
 // their paths.
 func (w *window) pickFiles(r driver.FilesRequest, id uint32) {
@@ -456,20 +475,7 @@ func (w *window) showPickFiles(r driver.FilesRequest, id uint32) {
 		return
 	}
 	configureFileDialog(dialog, r.Title, r.Button, r.Start)
-	if len(r.Types) > 0 {
-		filter := gtkFileFilterNew()
-		name := r.TypesName
-		if name == "" {
-			name = "Files"
-		}
-		gtkFileFilterSetName(filter, cstr(name))
-		for _, t := range r.Types {
-			if ext, ok := strings.CutPrefix(t, "."); ok {
-				gtkFileFilterAddSuffix(filter, cstr(ext))
-			} else {
-				gtkFileFilterAddMIMEType(filter, cstr(t))
-			}
-		}
+	if filter := gtkFileFilterFor(r.Types, r.TypesName); filter != 0 {
 		gtkFileDialogSetDefaultFilter(dialog, filter)
 		gObjectUnref(filter)
 	}
@@ -568,6 +574,29 @@ func dialogStartFolder(start string) uintptr {
 	return 0
 }
 
+func gtkFileFilterFor(types []string, name string) uintptr {
+	if len(types) == 0 {
+		return 0
+	}
+	filter := gtkFileFilterNew()
+	if name == "" {
+		name = "Files"
+	}
+	gtkFileFilterSetName(filter, cstr(name))
+	for _, t := range types {
+		if ext, ok := strings.CutPrefix(t, "."); ok {
+			if strings.Contains(ext, ".") {
+				gtkFileFilterAddPattern(filter, cstr("*."+ext))
+			} else {
+				gtkFileFilterAddSuffix(filter, cstr(ext))
+			}
+		} else {
+			gtkFileFilterAddMIMEType(filter, cstr(t))
+		}
+	}
+	return filter
+}
+
 // showSaveFile shows GtkFileDialog's save dialog suggesting r's name, then
 // writes the file where the user chose off the main thread.
 func (w *window) showSaveFile(r driver.SaveRequest, id uint32) {
@@ -586,6 +615,10 @@ func (w *window) showSaveDialog(r driver.SaveRequest, id uint32) {
 	}
 	gtkFileDialogSetModal(dialog, 1)
 	configureFileDialog(dialog, "", "", r.Start)
+	if filter := gtkFileFilterFor(r.SaveFilterTypes(), r.TypesName); filter != 0 {
+		gtkFileDialogSetDefaultFilter(dialog, filter)
+		gObjectUnref(filter)
+	}
 	gtkFileDialogSetInitialName(dialog, cstr(r.Name))
 	gtkFileDialogSave(dialog, w.toplevel(), 0, cbAsync, async(func(source, result uintptr) {
 		var gerr uintptr
@@ -775,6 +808,12 @@ const (
 // contrastMore is GTK_INTERFACE_CONTRAST_MORE, the value of gtk-interface-contrast, 4.20 and later, when the session asks for more contrast.
 const contrastMore = 2
 
+// reducedMotion reports whether GTK has gtk-interface-reduced-motion, 4.22 and later, which follows the session's reduced motion apart from gtk-enable-animations.
+func reducedMotion() bool { return gtkGetMinorVersion() >= 22 }
+
+// motionReduce is GTK_REDUCED_MOTION_REDUCE, the value of gtk-interface-reduced-motion when the session asks for less motion.
+const motionReduce = 1
+
 // GTK-thread-only state guarding GTK 4.22 theme-loss recovery on color-scheme changes.
 var (
 	preferDarkSynced  bool
@@ -884,6 +923,20 @@ func (w *window) setAppearance(a driver.Appearance) {
 
 // setFrame sizes the window and positions it on X11 when Move is set. A Wayland toplevel keeps the position its compositor chooses.
 func (w *window) setFrame(f driver.WindowFrame) {
+	if w.floatingLayer {
+		if f.Width > 0 && f.Height > 0 {
+			w.fitWidth, w.fitHeight = int32(math.Ceil(float64(f.Width))), int32(math.Ceil(float64(f.Height)))
+			gtkWindowSetDefaultSize(w.win, w.fitWidth, w.fitHeight)
+		}
+		if f.Move {
+			w.panelFramed = true
+			w.panelOrigin = driver.Point{X: f.X, Y: f.Y}
+		}
+		if w.visible {
+			w.placeFloatingLayer()
+		}
+		return
+	}
 	var width, height int32
 	gtkWindowGetDefaultSize(w.win, &width, &height)
 	if f.Width > 0 {
@@ -891,6 +944,12 @@ func (w *window) setFrame(f driver.WindowFrame) {
 	}
 	if f.Height > 0 {
 		height = int32(f.Height)
+	}
+	if c := w.chrome.constraints; windowFixedSize(c) {
+		// A fixed window is as large as its content asks for.
+		chromeWidth, chromeHeight := w.frameChrome()
+		size := c.Clamp(driver.Size{Width: driver.Points(max(width-chromeWidth, 1)), Height: driver.Points(max(height-chromeHeight, 1))})
+		gtkWidgetSetSizeRequest(w.surface, int32(size.Width), int32(size.Height))
 	}
 	position, placed := w.framePosition()
 	if f.Move {
@@ -956,8 +1015,12 @@ func (w *window) setConstraints(c driver.WindowConstraints) {
 		return
 	}
 	w.chrome.constraints = c
-	size := c.Clamp(driver.Size{Width: w.lastWidth, Height: w.lastHeight})
-	gtkWindowSetDefaultSize(w.win, int32(size.Width), int32(size.Height))
+	size := c.Clamp(w.restoredContent())
+	w.updateWindowLimits()
+	// The content asks for its whole size first, to measure the window around it: the limits may have given it a header.
+	gtkWidgetSetSizeRequest(w.surface, int32(size.Width), int32(size.Height))
+	around := minimumSize(w.win)
+	gtkWindowSetDefaultSize(w.win, int32(around.Width), int32(around.Height))
 	fixed := windowFixedSize(c)
 	request := func(p driver.Points) int32 {
 		if p > 0 {
@@ -965,13 +1028,12 @@ func (w *window) setConstraints(c driver.WindowConstraints) {
 		}
 		return -1 // no minimum
 	}
-	if fixed {
-		gtkWidgetSetSizeRequest(w.surface, int32(size.Width), int32(size.Height))
-	} else {
+	if !fixed {
 		gtkWidgetSetSizeRequest(w.surface, request(c.MinWidth), request(c.MinHeight))
 	}
 	gtkWindowSetResizable(w.win, boolInt(!fixed))
-	w.updateWindowLimits()
+	w.updateDecorationLayout()
+	w.applyMaximumHints()
 	w.updatePointerCursor()
 	if w.captionButtons() {
 		w.snapCaptionFade(time.Now(), w.currentCaptionLook())

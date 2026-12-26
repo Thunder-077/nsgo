@@ -46,7 +46,6 @@ var (
 	gtkTextViewSetBottomMargin      func(uintptr, int32)
 	gtkTextViewSetLeftMargin        func(uintptr, int32)
 	gtkTextViewSetRightMargin       func(uintptr, int32)
-	gtkTextViewResetImContext       func(uintptr)
 	gtkWidgetObserveControllers     func(uintptr) uintptr
 	gtkEventControllerKeyGetType    func() uintptr
 	gtkEventControllerKeyGetIM      func(uintptr) uintptr
@@ -94,10 +93,12 @@ var (
 	gtkLabelSetYalign               func(uintptr, float32)
 	gSignalStopEmissionByName       func(uintptr, *byte)
 	gObjectSetStr                   func(uintptr, *byte, *byte, uintptr)
+	pangoFindBaseDir                func(string, int32) int32
 	gtkStyleContextAddForDisplay    func(uintptr, uintptr, uint32)
 	gtkStyleContextRemoveDisplay    func(uintptr, uintptr)
 
 	cbEntryInsert, cbEntryDelete, cbEntrySelection, cbPreedit                               uintptr
+	cbBackspace, cbBufferBegin, cbBufferEnd                                                 uintptr
 	cbBufferChanged, cbBufferInsert, cbBufferDelete, cbBufferMark, cbAreaKey, cbInputScroll uintptr
 	editorProviders                                                                         atomic.Int64
 )
@@ -121,7 +122,6 @@ func bindEditing() {
 		{&gtkTextViewSetBottomMargin, "gtk_text_view_set_bottom_margin"},
 		{&gtkTextViewSetLeftMargin, "gtk_text_view_set_left_margin"},
 		{&gtkTextViewSetRightMargin, "gtk_text_view_set_right_margin"},
-		{&gtkTextViewResetImContext, "gtk_text_view_reset_im_context"},
 		{&gtkWidgetObserveControllers, "gtk_widget_observe_controllers"},
 		{&gtkEventControllerKeyGetType, "gtk_event_controller_key_get_type"},
 		{&gtkEventControllerKeyGetIM, "gtk_event_controller_key_get_im_context"},
@@ -174,6 +174,7 @@ func bindEditing() {
 	}
 	purego.RegisterLibFunc(&gSignalStopEmissionByName, gobjectLib, "g_signal_stop_emission_by_name")
 	purego.RegisterLibFunc(&gObjectSetStr, gobjectLib, "g_object_set")
+	purego.RegisterLibFunc(&pangoFindBaseDir, pangoLib, "pango_find_base_dir")
 }
 
 func init() {
@@ -185,6 +186,9 @@ func init() {
 	cbBufferInsert = newCallback(bufferInsertCallback)
 	cbBufferDelete = newCallback(bufferDeleteCallback)
 	cbBufferMark = newCallback(bufferMarkCallback)
+	cbBufferBegin = newCallback(bufferBeginCallback)
+	cbBufferEnd = newCallback(bufferEndCallback)
+	cbBackspace = newCallback(backspaceCallback)
 	cbAreaKey = newCallback(areaKeyCallback)
 	cbInputScroll = newCallback(inputScrollCallback)
 }
@@ -208,7 +212,11 @@ func entryStyle(v *view) string {
 	in := v.inputConfig()
 	f := in.Style.Font
 	name := "#" + editorName(v)
-	all := name + ", " + name + " *, " + name + "-hint"
+	// The editor's own parts are at most two levels in, an entry's under its text.
+	// Its context menu hangs there too and keeps the theme's look; selection and
+	// placeholder sit under text as well and take their own rules (or the theme's
+	// selection when none is set) while inheriting font properties from text.
+	all := name + ", " + name + " > *:not(popover):not(selection):not(placeholder), " + name + " > text > *:not(popover):not(selection):not(placeholder), " + name + "-hint"
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s { padding: 0; margin: 0; min-width: 0; min-height: 0; border: none; border-radius: 0; box-shadow: none; background: none; background-color: transparent; outline: none; }\n", all)
 	caret := in.Style.Color
@@ -283,10 +291,6 @@ func (w *window) configure(v *view, in *driver.InputConfig) {
 		(in.Disabled || in.Readonly || in.Multiline != (v.textView != 0)) {
 		// Commit any active preedit while the old config still allows edits,
 		// before turning disabled/read-only or rebuilding the editor.
-		if v.textView != 0 && v.preedit.Active() {
-			v.preedit.BeginForceFinish()
-			gtkTextViewResetImContext(v.textView)
-		}
 		w.finishPreedit(v)
 	}
 	v.input = in
@@ -298,6 +302,8 @@ func (w *window) configure(v *view, in *driver.InputConfig) {
 		text := w.editorText(v)
 		focused := w.focus == v
 		w.dropEditor(v)
+		// Loaded first: a GtkText keeps the letter spacing it was made with.
+		w.styleEntry(v)
 		w.makeEditor(v, in.Multiline)
 		w.setText(v, text)
 		if focused {
@@ -329,36 +335,42 @@ func (w *window) configure(v *view, in *driver.InputConfig) {
 		gtkTextViewSetBottomMargin(tv, int32(math.Round(float64(p.Bottom))))
 		gtkTextViewSetLeftMargin(tv, int32(math.Round(float64(p.Left))))
 		gtkTextViewSetRightMargin(tv, int32(math.Round(float64(p.Right))))
-		justify, x := int32(0), float32(0)
-		if in.Style.RTL {
-			justify, x = 1, 1
-		}
+		// GTK turns left and right around for right-to-left text, the hint's place too.
+		justify, x := int32(justifyLeft), float32(0)
 		switch in.Style.Align {
 		case driver.TextAlignCenter:
-			justify, x = 2, 0.5
+			justify, x = justifyCenter, 0.5
 		case driver.TextAlignEnd:
-			if in.Style.RTL {
-				justify, x = 0, 0
-			} else {
-				justify, x = 1, 1
-			}
+			justify, x = justifyRight, 1
 		}
 		gtkTextViewSetJustification(tv, justify)
+		gtkLabelSetJustify(v.hint, justify)
 		gtkLabelSetText(v.hint, cstr(in.Placeholder))
 		gtkLabelSetXalign(v.hint, x)
-		setWidgetLanguage(v.hint, in.Style.Font.Language, in.Placeholder, true)
+		// The placeholder wraps over the lines the box shows and ends the last in an ellipsis, rather than showing the top of a line cut by the box.
+		lineH := float32(in.Style.LineHeight)
+		if lineH <= 0 {
+			e := w.fontExtent(in.Style.Font, uiFontFamily())
+			lineH = float32(e.Ascent + e.Descent)
+		}
+		gtkLabelSetLines(v.hint, hintLines(float32(in.Content.Size.Height), lineH))
+		gtkLabelSetEllipsize(v.hint, pangoEllipsizeEnd)
+		setWidgetAttributes(v.hint, in, in.Placeholder, w.runRises(in, in.Placeholder, textViewWidth(in)), true)
 		text := w.editorText(v)
 		w.applyBufferStyle(v, text)
 		w.updateEditorPlaceholder(v)
 		v.showHint(text)
 	} else {
-		directTree(v.entry, dir)
 		gtkEntrySetPlaceholderText(v.entry, cstr(in.Placeholder))
+		directTree(v.entry, dir) // the placeholder's label too, which it made
 		gtkEntrySetVisibility(v.entry, boolInt(!in.Masked))
 		gtkEditableSetEditable(v.entry, editable)
 		gtkEntrySetInputPurpose(v.entry, purpose)
 		gtkEntrySetInputHints(v.entry, hints)
-		setWidgetLanguage(v.entry, in.Style.Font.Language, "", false)
+		w.styleEntryText(v, w.editorText(v), true)
+		if label := entryPlaceholder(v.entry); label != 0 {
+			setWidgetAttributes(label, in, in.Placeholder, w.runRises(in, in.Placeholder, driver.Auto), true)
+		}
 		switch in.Style.Align {
 		case driver.TextAlignCenter:
 			gtkEntrySetAlignment(v.entry, 0.5)
@@ -380,6 +392,9 @@ func (w *window) configure(v *view, in *driver.InputConfig) {
 	}
 	w.styleEntry(v)
 }
+
+// GtkWrapMode: at words, and at words, then characters.
+const gtkWrapWord, gtkWrapWordChar = 2, 3
 
 // GTK's input purposes and hints.
 const (
@@ -465,7 +480,7 @@ func (w *window) makeEditor(v *view, multiline bool) {
 		gObjectRefSink(v.entry)
 		gtkScrolledWindowSetPolicy(v.entry, 2, 1) // never across, as needed down
 		v.textView = gtkTextViewNew()
-		gtkTextViewSetWrapMode(v.textView, 3) // words, then characters
+		gtkTextViewSetWrapMode(v.textView, gtkWrapWordChar)
 		gtkTextViewSetAcceptsTab(v.textView, 0)
 		gtkScrolledWindowSetChild(v.entry, v.textView)
 		v.buffer = gtkTextViewGetBuffer(v.textView)
@@ -475,6 +490,9 @@ func (w *window) makeEditor(v *view, multiline bool) {
 		gSignalConnect(v.buffer, "insert-text", cbBufferInsert, w.handle)
 		gSignalConnect(v.buffer, "delete-range", cbBufferDelete, w.handle)
 		gSignalConnect(v.buffer, "mark-set", cbBufferMark, w.handle)
+		gSignalConnect(v.buffer, "begin-user-action", cbBufferBegin, w.handle)
+		gSignalConnect(v.buffer, "end-user-action", cbBufferEnd, w.handle)
+		gSignalConnect(v.textView, "backspace", cbBackspace, w.handle)
 		gSignalConnect(v.textView, "preedit-changed", cbPreedit, w.handle)
 		gSignalConnect(v.textView, "paste-clipboard", cbPasteClipboard, w.handle)
 		// Added after GtkTextView's own focus controller so GTK's focus-out
@@ -501,8 +519,6 @@ func (w *window) makeEditor(v *view, multiline bool) {
 		gObjectRefSink(v.entry)
 		gSignalConnect(v.entry, "changed", cbEntryChanged, w.handle)
 		gSignalConnect(v.entry, "activate", cbEntryActivate, w.handle)
-		gSignalConnect(v.entry, "insert-text", cbEntryInsert, w.handle)
-		gSignalConnect(v.entry, "delete-text", cbEntryDelete, w.handle)
 		gSignalConnect(v.entry, "notify::cursor-position", cbEntrySelection, w.handle)
 		gSignalConnect(v.entry, "notify::selection-bound", cbEntrySelection, w.handle)
 		// The entry's text widget, not the entry, takes the focus. Adding our
@@ -514,6 +530,10 @@ func (w *window) makeEditor(v *view, multiline bool) {
 			gSignalConnect(focus, "leave", cbEntryFocusLeave, w.handle)
 			gtkWidgetAddController(text, focus)
 			w.entries[focus] = v
+			// The entry passes only changed on from its text widget, which makes the edits.
+			gSignalConnect(text, "insert-text", cbEntryInsert, w.handle)
+			gSignalConnect(text, "delete-text", cbEntryDelete, w.handle)
+			gSignalConnect(text, "backspace", cbBackspace, w.handle)
 			gSignalConnect(text, "preedit-changed", cbPreedit, w.handle)
 			gSignalConnect(text, "paste-clipboard", cbPasteClipboard, w.handle)
 			w.entries[text] = v
@@ -524,6 +544,7 @@ func (w *window) makeEditor(v *view, multiline bool) {
 	// Hosted in the input's widget underneath any overlay children such as a Scrollbar host.
 	gtkWidgetInsertBefore(v.entry, v.widget, firstView)
 	w.entries[v.entry] = v
+	w.setNativeTarget(v, true)
 	v.editorFocusable = w.inputFocusWidget(v) != 0
 	if v.viewProps().ActiveDescendant != 0 || v.viewProps().Controls != nil {
 		w.updateActiveAndControlsRelations(v)
@@ -546,6 +567,7 @@ func (w *window) dropEditor(v *view) {
 		w.stopCaretBlink()
 	}
 	v.preedit.Reset()
+	w.setNativeTarget(v, false)
 	for k, e := range w.entries {
 		if e == v {
 			delete(w.entries, k)
@@ -560,48 +582,137 @@ func (w *window) dropEditor(v *view) {
 	}
 	v.textView, v.buffer, v.vadj = 0, 0, 0
 	v.editorFocusable = false
-	v.langTag, v.keepAllTag = 0, 0
+	v.langTag, v.keepAllTag, v.alignTag = 0, 0, 0
+	v.acting, v.changed, v.deleting, v.replacing = false, false, false, false
 	v.riseTags = nil
 	v.editorPlaceholder.reset()
 }
 
-// setWidgetLanguage sets or clears a PangoAttrList carrying language (and, for Korean multiline placeholder labels, keep-all word breaks) on a GtkLabel or GtkEntry.
-func setWidgetLanguage(widget uintptr, language, text string, label bool) {
-	if language == "" {
-		if label {
-			gtkLabelSetAttributes(widget, 0)
-		} else {
-			gtkEntrySetAttributes(widget, 0)
-		}
+// setWidgetAttributes gives a GtkLabel or GtkEntry showing text in in's style the attributes its CSS does not carry: the language, a Korean label's keep-all word breaks, and rises.
+func setWidgetAttributes(widget uintptr, in *driver.InputConfig, text string, rises []runRise, label bool) {
+	set := gtkEntrySetAttributes
+	if label {
+		set = gtkLabelSetAttributes
+	}
+	language := in.Style.Font.Language
+	if language == "" && len(rises) == 0 {
+		set(widget, 0)
 		return
 	}
 	list := pangoAttrListNew()
-	if attr := pangoAttrLanguageNew(pangoLanguageFromString(cstr(language))); attr != 0 {
-		setAttributeRange(attr, 0, ^uint32(0))
-		pangoAttrListInsert(list, attr)
+	add := func(attr uintptr, start, end uint32) {
+		if attr != 0 {
+			setAttributeRange(attr, start, end)
+			pangoAttrListInsert(list, attr)
+		}
+	}
+	if language != "" {
+		add(pangoAttrLanguageNew(pangoLanguageFromString(cstr(language))), 0, ^uint32(0))
 	}
 	if label && driver.KeepAllWords(language) && text != "" {
 		for _, r := range driver.KeepAllWordRanges(text) {
-			if attr := pangoAttrAllowBreaksNew(0); attr != 0 {
-				setAttributeRange(attr, uint32(r[0]), uint32(r[1]))
-				pangoAttrListInsert(list, attr)
-			}
+			add(pangoAttrAllowBreaksNew(0), uint32(r[0]), uint32(r[1]))
 		}
 	}
-	if label {
-		gtkLabelSetAttributes(widget, list)
-	} else {
-		gtkEntrySetAttributes(widget, list)
+	for _, r := range rises {
+		add(pangoAttrRiseNew(r.rise), uint32(r.start), uint32(r.end))
 	}
+	set(widget, list)
 	pangoAttrListUnref(list)
 }
 
-// applyBufferStyle updates language, word breaks and baselines after edits and reflow.
+// styleEntryText gives a single-line editor holding text its attributes; without a restyle, for an edit, only when it has or had rises, which alone depend on the text.
+func (w *window) styleEntryText(v *view, text string, restyle bool) {
+	in := v.inputConfig()
+	var rises []runRise
+	if !in.Masked { // it shows bullets
+		rises = w.runRises(in, text, driver.Auto)
+	}
+	if restyle || v.entryRises || len(rises) > 0 {
+		setWidgetAttributes(v.entry, in, text, rises, false)
+	}
+	v.entryRises = len(rises) > 0
+}
+
+// entryPlaceholder is the label a GtkEntry's GtkText shows its placeholder in, or 0.
+func entryPlaceholder(entry uintptr) uintptr {
+	text := gtkEditableGetDelegate(entry)
+	if text == 0 {
+		return 0
+	}
+	for c := gtkWidgetGetFirstChild(text); c != 0; c = gtkWidgetGetNextSibling(c) {
+		if gTypeIsA(c, gtkLabelGetType()) != 0 {
+			return c
+		}
+	}
+	return 0
+}
+
+// GTK's justifications, where left is a line's start.
+const justifyLeft, justifyRight, justifyCenter = 0, 1, 2
+
+// alignParagraphs keeps each paragraph of v at the start or end of the input's direction, as texts are: GTK takes them from the paragraph's own letters, so one written the other way gets the opposite justification.
+func (w *window) alignParagraphs(v *view, text string, start, end *textIter) {
+	if v.alignTag != 0 {
+		gtkTextBufferRemoveTag(v.buffer, v.alignTag, start, end)
+	}
+	st := v.inputConfig().Style
+	if st.Align == driver.TextAlignCenter {
+		return
+	}
+	other := oppositeParagraphs(text, st.RTL)
+	if len(other) == 0 {
+		return
+	}
+	if v.alignTag == 0 {
+		v.alignTag = gtkTextTagNew(nil)
+		gtkTextTagTableAdd(gtkTextBufferGetTagTable(v.buffer), v.alignTag)
+		gObjectUnref(v.alignTag)
+	}
+	justify := int32(justifyRight)
+	if st.Align == driver.TextAlignEnd {
+		justify = justifyLeft
+	}
+	gObjectSetBool(v.alignTag, cstr("justification"), justify, 0)
+	var a, b textIter
+	for _, r := range other {
+		gtkTextBufferGetIterAtOffset(v.buffer, &a, int32(r[0]))
+		gtkTextBufferGetIterAtOffset(v.buffer, &b, int32(r[1]))
+		gtkTextBufferApplyTag(v.buffer, v.alignTag, &a, &b)
+	}
+}
+
+// oppositeParagraphs returns the paragraphs of text, in characters with their line breaks, that GTK lays out against rtl. One without letters follows the one before it, else the one after.
+func oppositeParagraphs(text string, rtl bool) (out [][2]int) {
+	if !rtl && !strings.ContainsFunc(text, func(r rune) bool { return r >= 0x590 }) {
+		return nil
+	}
+	at, last := 0, int32(pangoDirectionNeutral)
+	for line := range strings.SplitAfterSeq(text, "\n") {
+		end := at + utf8.RuneCountInString(line)
+		if d := pangoFindBaseDir(line, int32(len(line))); d != pangoDirectionNeutral {
+			if last == pangoDirectionNeutral {
+				if (d == pangoDirectionRTL) != rtl && at > 0 {
+					out = append(out, [2]int{0, at}) // those before the first with letters
+				}
+			}
+			last = d
+		}
+		if last != pangoDirectionNeutral && (last == pangoDirectionRTL) != rtl && end > at {
+			out = append(out, [2]int{at, end})
+		}
+		at = end
+	}
+	return out
+}
+
+// applyBufferStyle updates language, word breaks, alignment and baselines after edits and reflow.
 func (w *window) applyBufferStyle(v *view, text string) {
 	lang := v.inputConfig().Style.Font.Language
 	var start, end textIter
 	gtkTextBufferGetBounds(v.buffer, &start, &end)
 	w.alignBuffer(v, text, &start, &end)
+	w.alignParagraphs(v, text, &start, &end)
 	if lang != "" {
 		if v.langTag == 0 {
 			tag := gtkTextTagNew(nil)
@@ -676,25 +787,22 @@ func (w *window) editorText(v *view) string {
 }
 
 // setText sets the editor's text, reporting nothing, keeping the caret
-// where it was, or at the end if it was there.
+// where driver.CaretAfter puts it.
 func (w *window) setText(v *view, text string) {
 	old := w.editorText(v)
 	if old == text {
 		return
 	}
-	oldLen := utf8.RuneCountInString(old)
 	_, oldEnd := w.selection(v)
 	v.setting = true
+	v.deleting = false
 	if v.buffer != 0 {
 		gtkTextBufferSetText(v.buffer, cstr(text), -1)
 	} else {
 		gtkEditableSetText(v.entry, cstr(text))
 	}
-	newLen := utf8.RuneCountInString(text)
-	at := min(oldEnd, newLen)
-	if oldEnd >= oldLen {
-		at = newLen
-	}
+	u := driver.CaretAfter(old, unitsOf(old, oldEnd), text)
+	at := utf8.RuneCountInString(text[:driver.UTF16Offset(text, u)])
 	if v.buffer != 0 {
 		var it textIter
 		gtkTextBufferGetIterAtOffset(v.buffer, &it, int32(at))
@@ -704,7 +812,6 @@ func (w *window) setText(v *view, text string) {
 		gtkEditableSelectRegion(v.entry, int32(at), int32(at))
 	}
 	v.setting = false
-	u := unitsOf(text, at)
 	v.fs.SetSelection(driver.TextRange{Start: u, End: u})
 	w.updateHint(v)
 }
@@ -792,8 +899,6 @@ func (w *window) commitComposition(v *view) {
 		v.preedit.Reset()
 	})
 	if !ok {
-		v.preedit.BeginForceFinish()
-		resetInputMethod(v)
 		w.finishPreedit(v)
 		return
 	}
@@ -801,7 +906,7 @@ func (w *window) commitComposition(v *view) {
 	w.updateHint(v)
 }
 
-// resetInputMethod resets the input method context of v's editor (its entry's text, or its text view), which GTK keeps private and hands to the editor's key controller. gtk_text_view_reset_im_context resets only after a key the input method took, not a composition that came without one.
+// resetInputMethod resets the input method context of v's editor (its entry's text, or its text view), which GTK keeps private and hands to the editor's key controller. It is reset whether a key or anything else began the composition, which gtk_text_view_reset_im_context leaves alone.
 func resetInputMethod(v *view) {
 	widget := v.textView
 	if widget == 0 {
@@ -842,10 +947,6 @@ func (w *window) insertText(v *view, text string) {
 		return
 	}
 	if v.preedit.Active() {
-		if v.textView != 0 {
-			v.preedit.BeginForceFinish()
-			gtkTextViewResetImContext(v.textView)
-		}
 		w.finishPreedit(v)
 	}
 	current := w.editorText(v)
@@ -915,8 +1016,11 @@ func (w *window) insertText(v *view, text string) {
 	}
 }
 
-// reportSelection reports the user's selection in UTF-16 units.
+// reportSelection reports the user's selection in UTF-16 units. One an edit leaves waits for its text (edited).
 func (w *window) reportSelection(v *view) {
+	if !v.setting && (v.acting || w.editorText(v) != v.fs.Known()) {
+		return
+	}
 	if !v.setting {
 		w.caretMoved(v)
 	}
@@ -928,15 +1032,30 @@ func (w *window) reportSelection(v *view) {
 	v.fs.Selected(driver.TextRange{Start: unitsOf(text, s), End: unitsOf(text, e)})
 }
 
-// edited reports the user's edit.
+// edited follows a change of the editor's text and reports the user's edit, one in a text view when the user action it is part of ends: typing or pasting over a selection deletes it, then inserts.
 func (w *window) edited(v *view) {
 	text := w.editorText(v)
 	if v.buffer != 0 {
 		w.applyBufferStyle(v, text)
 		v.showHint(text)
+	} else {
+		w.styleEntryText(v, text, false)
 	}
 	if v.setting {
 		return
+	}
+	if v.acting {
+		v.changed = true
+		return
+	}
+	w.reportEdit(v, text)
+}
+
+// reportEdit reports the edit that left text.
+func (w *window) reportEdit(v *view, text string) {
+	if v.deleting {
+		v.deleting = false
+		v.fs.Key("Backspace")
 	}
 	if v.fs.Edited(text) {
 		v.preedit.Edited()
@@ -1001,8 +1120,15 @@ func (w *window) insertion(v *view, text string, insert func(kept string)) bool 
 	if v.setting || v.clipping {
 		return true
 	}
-	kept, ok, whole := v.fs.Insert(w.editorText(v), 0, text)
-	if whole {
+	lines := text
+	if v.inputConfig().Multiline {
+		lines = driver.LineFeeds(text)
+	}
+	kept, ok, whole := v.fs.Insert(w.editorText(v), 0, lines)
+	if ok {
+		v.deleting = false // the selection the text replaces
+	}
+	if whole && lines == text {
 		return true
 	}
 	if ok && kept != "" {
@@ -1029,7 +1155,7 @@ func entryInsertCallback(entry uintptr, text uintptr, length int32, position uin
 
 func entryDeleteCallback(entry uintptr, start, end int32, data uintptr) {
 	if _, v := editorOf(entry, data); v != nil && !v.setting && end != start {
-		v.fs.Key("Backspace")
+		v.deleting = true
 	}
 }
 
@@ -1074,11 +1200,23 @@ func (w *window) commitEditorText(v *view, text string) {
 }
 
 // finishPreedit commits any uncommitted preedit text and ends the active
-// composition before the editor blurs or stops taking text.
+// composition before the editor blurs or stops taking text. The input method
+// is reset first: IBus answers a reset, which GTK's editors also do on any
+// insertion, by committing the preedit itself, so inserting it before would
+// enter it twice.
 func (w *window) finishPreedit(v *view) {
+	if v.preedit.Active() {
+		v.preedit.BeginForceFinish()
+		resetInputMethod(v)
+	}
 	if commit, _ := v.preedit.Finish(); commit != "" {
 		w.commitEditorText(v, commit)
 	}
+	w.endComposition(v)
+}
+
+// endComposition reports the composition's end and applies a value the app set while it lasted.
+func (w *window) endComposition(v *view) {
 	if value, apply := v.fs.Compose(false, "", nil, nil, w.editorText(v)); apply {
 		w.setText(v, value)
 	}
@@ -1103,10 +1241,14 @@ func preeditCallback(widget uintptr, preedit uintptr, data uintptr) {
 		}
 		w.updateHint(v)
 	case preeditEnd:
-		if value, apply := v.fs.Compose(false, "", nil, nil, w.editorText(v)); apply {
-			w.setText(v, value)
-		}
-		w.updateHint(v)
+		w.endComposition(v)
+	case preeditAwait:
+		// Posted tasks run below the priority of the input method's messages, so the commit that follows the cleared preedit is reported first.
+		w.post(func() {
+			if !v.deleted && v.preedit.EndAwaited() {
+				w.endComposition(v)
+			}
+		})
 	}
 }
 
@@ -1131,7 +1273,54 @@ func bufferInsertCallback(buffer uintptr, iter uintptr, text uintptr, length int
 }
 
 func bufferDeleteCallback(buffer uintptr, start, end uintptr, data uintptr) {
-	if _, v := editorOf(buffer, data); v != nil && !v.setting && gtkTextIterGetOffset(start) != gtkTextIterGetOffset(end) {
+	if w, v := editorOf(buffer, data); v != nil && !v.setting && gtkTextIterGetOffset(start) != gtkTextIterGetOffset(end) {
+		if v.deleting && v.replacing {
+			w.reportEdit(v, w.editorText(v)) // the last one, which no text replaced
+		}
+		s, e := w.selection(v)
+		v.deleting, v.replacing = true, s != e && int(gtkTextIterGetOffset(start)) == s && int(gtkTextIterGetOffset(end)) == e
+	}
+}
+
+func bufferBeginCallback(buffer uintptr, data uintptr) {
+	if _, v := editorOf(buffer, data); v != nil {
+		v.acting = true
+	}
+}
+
+func bufferEndCallback(buffer uintptr, data uintptr) {
+	w, v := editorOf(buffer, data)
+	if v == nil {
+		return
+	}
+	v.acting = false
+	if !v.changed {
+		w.reportSelection(v)
+		return
+	}
+	v.changed = false
+	if v.deleting && v.replacing {
+		// GTK deletes the selection typed text replaces in an action of its own: the insertion that follows reports both.
+		w.post(func() { w.endDeletion(v) })
+		return
+	}
+	w.edited(v)
+}
+
+// endDeletion reports the deletion of a selection that no text replaced.
+func (w *window) endDeletion(v *view) {
+	if v.deleting && !v.acting && !v.deleted && v.entry != 0 {
+		w.edited(v)
+	}
+}
+
+// backspaceCallback reports a Backspace with nothing before the caret to delete, which an input of tags takes its last tag away by; one that deletes is reported as it does.
+func backspaceCallback(editor uintptr, data uintptr) {
+	w, v := editorOf(editor, data)
+	if v == nil || v.setting || v.inputConfig().Readonly || v.inputConfig().Disabled {
+		return
+	}
+	if _, end := w.selection(v); end == 0 {
 		v.fs.Key("Backspace")
 	}
 }
@@ -1152,23 +1341,27 @@ func areaKeyCallback(controller uintptr, keyval, keycode, state uint32, data uin
 	if v == nil || keyval != gdkReturn && keyval != gdkKPEnter || v.fs.Composing() {
 		return 0
 	}
-	insert, blur := v.fs.Return(w.editorText(v), state&(gdkShift|gdkAlt) != 0)
-	if insert {
-		return 0
-	}
-	if blur {
-		w.focusEntry(nil)
-	}
-	return 1
+	return boolInt(!w.areaReturn(v, state))
 }
 
-// entryFocusEnterCallback reports an editor taking keyboard focus.
+// areaReturn answers Return in text view v with the modifiers in state, and reports whether the view still has to break the line.
+func (w *window) areaReturn(v *view, state uint32) (insert bool) {
+	w.endDeletion(v)
+	insert, blur := v.fs.Return(w.editorText(v), state&(gdkShift|gdkAlt) != 0)
+	if !insert && blur {
+		w.focusEntry(nil)
+	}
+	return insert
+}
+
+// entryFocusEnterCallback reports an editor taking keyboard focus, which ends a text selection: its keys are the editor's now.
 func entryFocusEnterCallback(controller, data uintptr) {
 	w, v := editorOf(controller, data)
 	if v == nil || w.focus == v {
 		return
 	}
 	w.setControlFocus(nil)
+	w.clearSelection()
 	w.focus = v
 	w.keyMatcher.Reset()
 	w.blinkCaret(v)
@@ -1189,6 +1382,7 @@ func entryFocusLeaveCallback(controller, data uintptr) {
 	w.focus = nil
 	w.keyMatcher.Reset()
 	w.stopCaretBlink()
+	w.endDeletion(v)
 	w.finishPreedit(v)
 	if v.events.Has(driver.EventBlur) {
 		w.engine.Dispatch(driver.Event{Kind: driver.EventBlur, ID: v.id})

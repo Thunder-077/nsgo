@@ -97,6 +97,8 @@ type gpuRender struct {
 	// inflight counts the command buffers committed whose completion handlers have not run.
 	inflight      sync.WaitGroup
 	width, height int // the surface's pixel size, which the main thread sets
+	// unsyncable says the layer can present without waiting for a refresh (CAMetalLayer.displaySyncEnabled, which macOS has and iOS does not), set once as the layer is made.
+	unsyncable bool
 
 	// The rest belongs to the render goroutine.
 	buffers     map[driver.GPUID]objc.ID
@@ -128,6 +130,9 @@ type gpuRender struct {
 	stagingPoolBytes     uint
 	stagingPoolClosed    bool
 	stagingAllocs        atomic.Int64
+
+	// presentMode is the mode the layer presents with, GPUPresentVSync until a frame asks for another.
+	presentMode driver.GPUPresentMode
 
 	sourceCtx    context.Context
 	sourceCancel context.CancelFunc
@@ -317,6 +322,7 @@ func NewGPULayer(cfg driver.GPUViewConfig, emit func(*driver.GPUEvent)) *GPULaye
 		layer.Send(sel("setWantsExtendedDynamicRangeContent:"), true)
 	}
 	r := newGPURender(dev, devGen, layer, queue, cfg, format, colorSpace, emit)
+	r.unsyncable = objc.Send[bool](layer, sel("respondsToSelector:"), sel("setDisplaySyncEnabled:"))
 	go r.loop()
 	return &GPULayer{Layer: layer, render: r}
 }
@@ -527,6 +533,7 @@ func (r *gpuRender) readyEvent(width, height int) *driver.GPUEvent {
 		FormatUsages:           metalFormatUsages(dev),
 		RayQuery:               metalSupportsRayQuery(dev),
 		RayQueryHardware:       metalSupportsHardwareRayQuery(dev),
+		PresentImmediate:       r.unsyncable,
 	}
 	if ev.Features.RayQuery {
 		ev.Limits.MaxBLASGeometries = 1 << 16
@@ -1019,6 +1026,8 @@ const (
 	mtlPixelFormatBC1RGBASRGB         = 131
 	mtlPixelFormatBC3RGBA             = 134
 	mtlPixelFormatBC3RGBASRGB         = 135
+	mtlPixelFormatBC6HRGBFloat        = 150
+	mtlPixelFormatBC6HRGBUfloat       = 151
 	mtlPixelFormatBC7RGBAUnorm        = 152
 	mtlPixelFormatBC7RGBAUnormSRGB    = 153
 	mtlPixelFormatEACRGBA8            = 178
@@ -1097,6 +1106,10 @@ func gpuPixelFormat(f driver.GPUTextureFormat) uint {
 		return mtlPixelFormatBC3RGBA
 	case driver.GPUFormatBC3RGBAUnormSRGB:
 		return mtlPixelFormatBC3RGBASRGB
+	case driver.GPUFormatBC6HRGBUfloat:
+		return mtlPixelFormatBC6HRGBUfloat
+	case driver.GPUFormatBC6HRGBFloat:
+		return mtlPixelFormatBC6HRGBFloat
 	case driver.GPUFormatBC7RGBAUnorm:
 		return mtlPixelFormatBC7RGBAUnorm
 	case driver.GPUFormatBC7RGBAUnormSRGB:
@@ -1965,6 +1978,7 @@ func (r *gpuRender) run(frame driver.GPUFrame) {
 	}
 	before(-1)
 	if frame.Present && len(frame.Passes) > 0 && r.surface != nil && r.layer != 0 {
+		r.presentWith(frame.PresentMode)
 		r.present(f)
 	}
 	ok := true
@@ -3038,6 +3052,15 @@ func (r *gpuRender) encBind(e objc.ID, op gpuBindOp) {
 	case gpuBindUseResource:
 		Msg(e, selUseResourceUsageStages, uintptr(op.obj), uintptr(mtlResourceUsageRead), uintptr(op.stages))
 	}
+}
+
+// presentWith has the layer present with mode, on the render goroutine: PresentImmediate turns display sync off, so nextDrawable and presentDrawable no longer wait for a refresh. Where the layer cannot (iOS), it keeps VSync, which the device's features already report.
+func (r *gpuRender) presentWith(mode driver.GPUPresentMode) {
+	if mode == r.presentMode || !r.unsyncable {
+		return
+	}
+	r.presentMode = mode
+	r.layer.Send(sel("setDisplaySyncEnabled:"), mode != driver.GPUPresentImmediate)
 }
 
 // present copies the surface into the layer's next drawable and presents it.

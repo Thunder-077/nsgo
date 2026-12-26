@@ -156,6 +156,7 @@ const (
 	// Scroll props.
 	epHorizontal
 	epNoShrink
+	epFlexContent
 	epHideIndicator
 	epScrollbar
 	epScrollBehavior
@@ -510,6 +511,9 @@ func PropOnTextLayout(fn func([]TextLine)) ElementProp {
 
 func PropHorizontal(v bool) ElementProp { return ElementProp{kind: epHorizontal, num: boolNum(v)} }
 func PropNoShrink(v bool) ElementProp   { return ElementProp{kind: epNoShrink, num: boolNum(v)} }
+func PropFlexContent(v bool) ElementProp {
+	return ElementProp{kind: epFlexContent, num: boolNum(v)}
+}
 func PropHideIndicator(v bool) ElementProp {
 	return ElementProp{kind: epHideIndicator, num: boolNum(v)}
 }
@@ -1459,6 +1463,9 @@ func (t *Tree) applyElementProp(cx *Scope, n *node, prop ElementProp) elemDirty 
 			return 0
 		}
 		n.ownExtra().responder = r
+		if claims := r != nil && len(r.Claims) > 0; n.props.TouchResponder != claims {
+			n.ownProps().TouchResponder = claims
+		}
 		if r == nil && t.touches.responder == n {
 			t.releaseResponder()
 		}
@@ -1526,7 +1533,7 @@ func (t *Tree) applyElementProp(cx *Scope, n *node, prop ElementProp) elemDirty 
 	case epTooltip:
 		tip, _ := prop.val.(Node)
 		if tip == nil {
-			t.clearTooltip(n)
+			t.removeTooltip(n)
 			return 0
 		}
 		t.clearTooltip(n)
@@ -1912,6 +1919,11 @@ func (t *Tree) applyElementProp(cx *Scope, n *node, prop ElementProp) elemDirty 
 		es.noShrink = v
 		t.syncElementBase(n)
 		return edRestyle | edRestyleGroup
+	case epFlexContent:
+		if n.kind != driver.KindScroll || !n.setFlexContent(prop.num != 0) {
+			return 0
+		}
+		return edRestyle | edLayout
 	case epHideIndicator:
 		v := prop.num != 0
 		switch n.kind {

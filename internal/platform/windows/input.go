@@ -909,7 +909,11 @@ func (in *textInput) draw(p *painter, world matrix) {
 			}
 		}
 		re.drawD2D(p, world)
-		if in.focused && in.active && in.caretOn && in.editable() && !in.config.HideCaret && (!in.model.hasSelection() || in.isComposing()) {
+		if re.dropCaretShown {
+			s := float32(re.scale())
+			x, y := cx+float32(re.dropCaret.Left)/s, cy+re.yOffset+float32(re.dropCaret.Top)/s
+			p.fillRect(rectF{x, y, x + caretWidth(), y + float32(re.dropCaret.Bottom-re.dropCaret.Top)/s}, in.caretColor())
+		} else if in.focused && in.active && in.caretOn && in.editable() && !in.config.HideCaret && (!in.model.hasSelection() || in.isComposing()) {
 			if x, y, h, ok := re.caretRect(); ok {
 				snap := func(v float32) float32 { return float32(math.Round(float64(v * p.scale))) }
 				px := snap(cx+x) / p.scale
@@ -1102,7 +1106,6 @@ func (w *window) setFocus(in *textInput) {
 	if old == in {
 		return
 	}
-	w.restore = nil
 	if old != nil {
 		// Losing the focus commits what the IME composes, as Windows' own edit controls do. ImmNotifyIME delivers the result while old still has the focus, so its change and the composition's end precede the blur.
 		w.notifyComposition(cpsComplete)
@@ -1173,8 +1176,8 @@ func (w *window) tabTo(in *textInput) {
 }
 
 // tab moves the focus to the next field, or the previous one with Shift,
-// in tree order within the newest modal (and the innermost enclosing
-// FocusScope when focus is inside one), and reports whether there was
+// in tree order within the newest modal and what is above it (or the innermost
+// enclosing FocusScope when focus is inside one), and reports whether there was
 // one.
 func (w *window) tab(back bool) bool {
 	dir := driver.NativeFocusForward
@@ -1192,22 +1195,23 @@ func (w *window) tabFrom(cur *view, back bool, dir driver.NativeFocusDirection) 
 		return false
 	}
 	scope := modalScope
-	if cur != nil && !cur.deleted && isAncestor(modalScope, cur) {
+	if cur != nil && !cur.deleted && reaches(modalScope, cur) {
 		var found *view
 		for p := cur; p != nil; p = p.parent {
 			if p.deleted || p.viewStyle().Hidden {
 				found = nil
 				break
 			}
-			if found == nil && p.viewProps().FocusScope {
+			// One around the modal confines nothing.
+			if found == nil && p.viewProps().FocusScope && (p == modalScope || !isAncestor(p, modalScope)) {
 				found = p
 			}
 			if p == modalScope {
-				if found != nil {
-					scope = found
-				}
 				break
 			}
+		}
+		if found != nil {
+			scope = found
 		}
 	}
 	var stops []*view
@@ -1224,6 +1228,14 @@ func (w *window) tabFrom(cur *view, back bool, dir driver.NativeFocusDirection) 
 		}
 	}
 	collect(scope)
+	// Tab goes on from the modal's stops to those of what is above it.
+	for p, root := scope, w.view(w.root); scope == modalScope && p != nil && p != root && p.parent != nil; p = p.parent {
+		for _, c := range p.parent.treeChildren() {
+			if above(c, modalScope) {
+				collect(c)
+			}
+		}
+	}
 	if len(stops) == 0 {
 		return scope != modalScope
 	}
@@ -1248,8 +1260,8 @@ func (w *window) tabFrom(cur *view, back bool, dir driver.NativeFocusDirection) 
 	return true
 }
 
-// focusScope returns where the focus may go: the newest modal shown, else
-// the root.
+// focusScope returns where the focus and drops may go: the newest modal
+// shown, one still fading in from opacity 0 too, else the root.
 func (w *window) focusScope() *view {
 	root := w.view(w.root)
 	if root == nil {
@@ -1258,7 +1270,7 @@ func (w *window) focusScope() *view {
 	scope := root
 	var find func(v *view)
 	find = func(v *view) {
-		if v.viewStyle().Hidden || v.viewStyle().Opacity <= 0 {
+		if v.viewStyle().Hidden {
 			return
 		}
 		if v.kind == driver.KindModal {
@@ -1293,28 +1305,6 @@ func isAncestor(a, v *view) bool {
 		}
 	}
 	return false
-}
-
-// checkFocus runs after each batch: a field that no longer shows loses
-// the focus, one a modal covers gives it up until the modal goes, and
-// then takes it back.
-func (w *window) checkFocus() {
-	in := w.focusedField()
-	scope := w.focusScope()
-	switch {
-	case in != nil && !w.shown(in.v):
-		w.setFocus(nil)
-	case in != nil && scope != nil && !isAncestor(scope, in.v):
-		w.setFocus(nil)
-		w.restore = in
-	case in == nil && w.restore != nil:
-		r := w.restore
-		if r.v.deleted || !r.focusable() {
-			w.restore = nil
-		} else if scope != nil && isAncestor(scope, r.v) && w.shown(r.v) {
-			w.setFocus(r)
-		}
-	}
 }
 
 // revealView scrolls the scroll views around v so that it shows.
@@ -2830,17 +2820,71 @@ func (w *window) fieldContextMenu(at *driver.Point) bool {
 		gx, gy := world.apply(float64(cx)+float64(c.X), float64(cy+h)+float64(c.Y))
 		x, y = int32(math.Round(gx*w.scale)), int32(math.Round(gy*w.scale))
 		page = driver.Point{X: driver.Points(gx), Y: driver.Points(gy)}
+		w.pressOutside(x, y)
 	}
 	if v := in.v; v != nil && v.events.Has(driver.EventContextMenu) {
 		if w.focusedField() != in {
 			w.setFocus(in)
 		}
 		w.engine.Dispatch(driver.Event{Kind: driver.EventContextMenu, ID: v.id, Point: v.surfacePoint(page), Page: page,
-			Modifiers: modifiers(), Count: uint32(w.fieldEdits(in))})
+			Bounds: w.inputSelectionBounds(in), Modifiers: modifiers(), Count: uint32(w.fieldEdits(in))})
 		return true
 	}
 	w.fieldMenu(in, x, y)
 	return true
+}
+
+// inputSelectionBounds returns the surface-coordinate bounding box of in's
+// current selection (or caret line when collapsed) so an input context menu
+// opens beside the selected text rather than over it.
+func (w *window) inputSelectionBounds(in *textInput) driver.Bounds {
+	if in == nil || in.v == nil {
+		return driver.Bounds{}
+	}
+	at, ok := w.surfaceBounds(in.v)
+	if !ok {
+		return driver.Bounds{}
+	}
+	c := in.config.Content.Origin
+	if in.re != nil {
+		s, e := in.re.getSel()
+		if s > e {
+			s, e = e, s
+		}
+		if rects := in.re.rangeRects(s, e); len(rects) > 0 {
+			minX, minY := rects[0].Origin.X, rects[0].Origin.Y
+			maxX, maxY := minX+rects[0].Size.Width, minY+rects[0].Size.Height
+			for _, r := range rects[1:] {
+				minX = min(minX, r.Origin.X)
+				minY = min(minY, r.Origin.Y)
+				maxX = max(maxX, r.Origin.X+r.Size.Width)
+				maxY = max(maxY, r.Origin.Y+r.Size.Height)
+			}
+			if maxY > minY {
+				return driver.Bounds{
+					Origin: driver.Point{X: at.Origin.X + c.X + minX, Y: at.Origin.Y + c.Y + minY},
+					Size:   driver.Size{Width: max(maxX-minX, 1), Height: maxY - minY},
+				}
+			}
+		}
+	}
+	if layout := in.textLayout(); layout != nil {
+		ox, oy := in.origin(layout)
+		masked := in.masked()
+		s := in.layoutPos(in.model.toDisplay(min(in.model.anchor, in.model.caret), masked))
+		e := in.layoutPos(in.model.toDisplay(max(in.model.anchor, in.model.caret), masked))
+		x1, y1, h1 := caretAt(layout, s)
+		x2, y2, h2 := caretAt(layout, e)
+		topY := min(y1, y2)
+		botY := max(y1+h1, y2+h2)
+		if botY > topY {
+			return driver.Bounds{
+				Origin: driver.Point{X: at.Origin.X + c.X + driver.Points(ox+min(x1, x2)), Y: at.Origin.Y + c.Y + driver.Points(oy+topY)},
+				Size:   driver.Size{Width: max(driver.Points(max(x1, x2)-min(x1, x2)), 1), Height: driver.Points(botY - topY)},
+			}
+		}
+	}
+	return driver.Bounds{}
 }
 
 // invalidate has the window drawn again.

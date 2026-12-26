@@ -53,6 +53,20 @@ return core.View{Children: []core.Node{
 
 `LabelledBy` names a control from several elements.
 
+## Lists and tab panels
+
+`RoleList` holds `RoleListItem`s, which screen readers announce with their count, as a leaderboard or a shop's rows. A view with `RoleTabPanel` that a tab lists in `Controls` is named by that tab, and by the selected one when several tabs share it:
+
+```go
+panel := new(core.Ref)
+base.Tabs{Children: []core.Node{base.Tab{Label: "Candy", Controls: []*core.Ref{panel}, Selected: candy}}}
+core.View{Ref: panel, Role: core.RoleTabPanel, Children: []core.Node{
+	core.View{Role: core.RoleList, Children: rows}, // each row a core.View with RoleListItem
+}}
+```
+
+Tests find them as `role:list`, `role:listitem` and `role:tabpanel`.
+
 ## Active descendant and controlled elements
 
 When keyboard focus stays on a search field or combobox while arrow keys move through popup suggestions, `ActiveDescendant` (`ActiveDescendantFunc`) identifies the highlighted option and `Controls` (`ControlsFunc`) lists the elements the control owns, in declared order:
@@ -106,12 +120,14 @@ core.Text{ContentFunc: func() string { return fmt.Sprintf("%d items in the baske
 
 ## Focus and the keyboard
 
-On desktops, the web and Apple TV, views that take presses are Tab stops. Return and Space press the focused view, and arrow keys move through tabs, radio groups and menus.
+On desktops, the web and Apple TV, views that take presses and text fields, read-only ones included, are Tab stops. Disabled ones and everything in a disabled view are not. Return and Space press the focused view, and arrow keys move through tabs, radio groups and menus.
 
 - `NoFocus` removes a stop; `Focusable` adds one.
 - `View.FocusScope` confines Tab, Shift+Tab, `core.MoveFocus` and `gamepad.EnableFocusNavigation` to that view's subtree while focus is inside it without blocking pointer input outside; modals still take precedence, and `core.MoveFocusWithin` navigates within a specific `Ref`.
 - `Style.FocusVisible` draws a focus ring only for keyboard focus.
 - `Ref.Focus()` moves focus; `core.FocusedRef(cx)` and `Ref.HoldsFocus()` reflect pending focus changes within the same step so you can inspect or restore focus immediately.
+- A `ui.Dialog` or `base.Dialog` focuses its first enabled control as it opens on desktops, unless you focus another (`AutoFocus`), it has an `OnConfirm`, or you set `NoAutoFocus`.
+- `OnFocusIn` and `OnFocusOut`, on `core.View` and on `base` and `ui` controls, hear the focus come to the control or a part of it and leave, such as to scroll it clear of a floating bar.
 - Phones with a hardware keyboard can focus pressables too.
 
 ## The user's settings

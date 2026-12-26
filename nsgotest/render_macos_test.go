@@ -39,10 +39,7 @@ func TestWindowlessCanvasSamples(t *testing.T) {
 		t.Run(sample.Name, func(t *testing.T) {
 			d := &core.Drawing{}
 			d.SetFillColor(core.RGB(0xffffff)).FillRect(0, 0, float32(sample.Width), float32(sample.Height))
-			d.Ops = append(d.Ops, sample.Drawing.Ops...)
-			d.Images = sample.Drawing.Images
-			d.Sprites = sample.Drawing.Sprites
-			d.Vertices = sample.Drawing.Vertices
+			d.AppendDrawing(sample.Drawing)
 			img, err := Render(d, core.Size{Width: core.Points(sample.Width), Height: core.Points(sample.Height)}, canvastest.Scale)
 			if err != nil {
 				t.Fatal(err)
@@ -818,6 +815,56 @@ func TestWindowlessTextAlignsRightAndLeft(t *testing.T) {
 	}
 	if minX, maxX := ink(core.TextAlignLeft, "שלום", 10); minX < 10 || minX > 15 || maxX > 100 {
 		t.Fatalf("left-aligned right-to-left ink spans x %d–%d, want it starting at 10", minX, maxX)
+	}
+}
+
+// TestWindowlessScopeNewDrawingCentersText exports centered text recorded with Scope.NewDrawing: it records the offset a canvas records, and RenderDrawing puts its ink on its x, which the approximation misses by tens of points (#5384).
+func TestWindowlessScopeNewDrawingCentersText(t *testing.T) {
+	requireWindowlessHost(t)
+	const w, h, x = 600, 100, 300
+	record := func(d *core.Drawing) *core.Drawing {
+		return d.SetFillColor(core.RGB(0)).SetTextAlign(core.TextAlignCenter).FillText("WIiiiil 1200", x, 60, core.Font{Size: 32})
+	}
+	var scope *core.Scope
+	var canvasX1 float32
+	app := Start(t, func(cx *core.Scope) core.Node {
+		scope = cx
+		return core.Canvas{Style: core.Style{Width: core.Pt(w), Height: core.Pt(h)}, Draw: func(d *core.Drawing, _ core.Size) {
+			ops := record(d).Ops
+			canvasX1 = ops[len(ops)-1].X1
+		}}
+	}, TextEngine(PlatformTextEngine()))
+	app.Advance(0)
+	var got image.Image
+	var gotErr error
+	var x1 float32
+	app.Post(func() {
+		d := record(scope.NewDrawing())
+		x1 = d.Ops[len(d.Ops)-1].X1
+		scope.RenderDrawing(d, core.Size{Width: w, Height: h}, 1, func(img image.Image, err error) {
+			got, gotErr = img, err
+		})
+	})
+	app.Advance(0)
+	if canvasX1 == 0 || x1 != canvasX1 {
+		t.Fatalf("Scope.NewDrawing recorded X1 %v, a canvas %v", x1, canvasX1)
+	}
+	if gotErr != nil || got == nil {
+		t.Fatalf("RenderDrawing failed: img=%v err=%v", got, gotErr)
+	}
+	minX, maxX := w, -1
+	for py := range h {
+		for px := range w {
+			if _, _, _, a := got.At(px, py).RGBA(); a != 0 {
+				minX, maxX = min(minX, px), max(maxX, px)
+			}
+		}
+	}
+	if maxX < 0 {
+		t.Fatal("the text drew no pixels")
+	}
+	if center := float64(minX+maxX+1) / 2; math.Abs(center-x) > 3 {
+		t.Fatalf("ink spans x %d–%d, centered on %v, want it centered on %d", minX, maxX, center, x)
 	}
 }
 

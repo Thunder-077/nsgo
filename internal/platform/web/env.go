@@ -225,9 +225,13 @@ func (s *surface) watchClose() {
 func (s *surface) quit(fn func()) {
 	if s.indexedStorage != nil {
 		go fn()
-	} else {
-		fn()
+		return
 	}
+	// The engine may be waiting on a GPU frame's fence, which only the event loop this callback holds completes.
+	if gpus.Load() != nil {
+		defer s.holdGPUWaits()()
+	}
+	fn()
 }
 
 // watchRatio follows the pixel ratio from ratio on, as a resolution
@@ -272,8 +276,18 @@ func (s *surface) applyEnvChange(env driver.Environment) {
 	}
 	repaint := env.PixelRatio != s.env.PixelRatio
 	darkChanged := env.Dark != s.env.Dark
+	wasReduced := s.motionReduced()
 	s.env = env
+	motionChanged := s.motionReduced() != wasReduced
 	for _, v := range s.views {
+		if motionChanged && v != nil {
+			if vs := v.viewStyle(); vs.Animation.Active() {
+				s.setKeyframes(v, vs.Animation)
+			}
+			if v.viewStyle().Transition.Duration > 0 {
+				s.setLook(v)
+			}
+		}
 		if repaint && v != nil && v.kind == driver.KindCanvas {
 			if ch := canvases.Load(); ch != nil {
 				ch.paint(s, v)
@@ -495,6 +509,7 @@ func (s *surface) environment() driver.Environment {
 		}
 	}
 	env.Displays, env.DisplayID = s.displaySnapshot()
+	s.canvasShaders(&env)
 	if w.desktop.Get("matches").Bool() {
 		env.Idiom = driver.IdiomDesktop
 	}

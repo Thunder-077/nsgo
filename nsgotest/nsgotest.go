@@ -428,6 +428,13 @@ type App struct {
 	// other targets the system's picker shows and PickFiles is not asked.
 	FilePicks []FilePick
 	PickFiles func(r FilePick) []core.File
+	// MediaPicks are the media picks the app asked for, oldest first.
+	// PickMedia answers each with the files the user picks; with none
+	// the user cancels. It answers headless and under `nsgo test -target`
+	// macos, windows and linux, in place of the system's picker; on the
+	// other targets the system's picker shows and PickMedia is not asked.
+	MediaPicks []MediaPick
+	PickMedia  func(r MediaPick) []core.File
 	// DirectoryPicks are the folder picks the app asked for, oldest first. PickDirectories answers each with the folders the user picks; with none the user cancels. It answers headless and under `nsgo test -target` macos, windows and linux, in place of the system's picker; on the other targets the system's picker shows and PickDirectories is not asked. Answer a pick with a temporary folder, core.Directory{Path: t.TempDir()}, and the app writes into it when it asked with PickDirectoriesOptions.Write (DirectoryPick.Write), as into the user's folder.
 	DirectoryPicks  []DirectoryPick
 	PickDirectories func(r DirectoryPick) []core.Directory
@@ -444,7 +451,8 @@ type App struct {
 	saveDestinations map[saveKey]saveDestination
 	// OpenedFiles are the files the app opened in other apps, oldest
 	// first. OpenFile answers whether an app opens each; every one does
-	// when it is nil.
+	// when it is nil. A target opens, reveals and trashes none, so a test
+	// never reaches the apps, the file manager or the trash.
 	OpenedFiles []driver.SharedFile
 	OpenFile    func(f driver.SharedFile) bool
 	// RevealedFiles records paths shown in the system file manager. RevealFile
@@ -627,9 +635,6 @@ type App struct {
 	// ImageSizes are the pixel sizes of the images the model's platform
 	// loads, by URI, which answer Scope.ImageSize; others fail to load.
 	ImageSizes map[string]driver.Size
-	// RenderDrawing, when set in a headless test, answers Scope.RenderDrawing
-	// instead of calling Render.
-	RenderDrawing func(d *core.Drawing, size core.Size, scale float64) (*image.RGBA, error)
 	// ImageBytes are the encoded byte sizes of URI images the model's platform loads, by URI or ImageSource.Key, used when modeling SetImageCacheLimit. Inline ImageSource.Data sources automatically count len(Data) bytes.
 	ImageBytes map[string]int64
 	// ImageCacheLimit is the encoded image cache memory budget last set with core.Scope.SetImageCacheLimit, defaulting to core.DefaultImageCacheLimit.
@@ -665,7 +670,7 @@ type App struct {
 	Clock *core.ManualClock
 	// wallTime is what the WallTime option sets.
 	wallTime *time.Time
-	// Secrets is the app's secure store, in memory: what Scope.Secrets keeps, by item, for a test to read or change, so no test touches the machine's keychain, also on a target. seedSecrets are what the Secrets option starts it with.
+	// Secrets is the app's secure store, in memory: what Scope.Secrets keeps, by item, for a test to read or change, so no test touches the machine's keychain, also on a target. Its Fail makes the store fail, also from the first build when an Option calls it. seedSecrets are what the Secrets option starts it with.
 	Secrets     *core.MemorySecrets
 	seedSecrets map[string]string
 	readAsset   func(context.Context, string, func(loaded, total int64)) ([]byte, error)
@@ -803,6 +808,8 @@ type App struct {
 	watchingPointer bool
 	// textEngine measures text; core.ApproxTextEngine when nil.
 	textEngine driver.TextEngine
+	// drawingRenderer answers Scope.RenderDrawing in a headless run instead of Render (DrawingRenderer).
+	drawingRenderer func(d *core.Drawing, size core.Size, scale float64) (*image.RGBA, error)
 	// lastPress, lastPressAt and lastPressPage are the view pressed last, when and where in the surface; clicks counts the presses of it in a row.
 	lastPress     driver.NodeID
 	lastPressAt   time.Time
@@ -810,6 +817,8 @@ type App struct {
 	clicks        uint32
 	// noGPU disables Env.SupportsGPU() in headless mode (NoGPU).
 	noGPU bool
+	// noCanvasShaders disables Env.SupportsCanvasShaders() in headless mode (NoCanvasShaders).
+	noCanvasShaders bool
 	// noGPUCompute disables compute shaders and storage buffers (NoGPUCompute).
 	noGPUCompute bool
 	gpuViews     map[driver.NodeID]*gpuViewState
@@ -1135,6 +1144,10 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 		env.GPU = true
 	} else {
 		env.GPU = false
+	}
+	env.CanvasShaders = !a.noCanvasShaders
+	if a.drawingRenderer != nil {
+		env.CanRenderDrawings = true
 	}
 	a.env = &env
 	env.ClipboardItems = true

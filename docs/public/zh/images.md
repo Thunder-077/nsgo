@@ -20,8 +20,8 @@ core.Image{
 - `ResizeMode`：`core.Cover` 填满并裁剪，`core.Contain` 完整显示，`core.Center` 保持原始尺寸。
 - `TintColor` 着色，`BlurRadius` 模糊，`ObjectPosition` 对齐。
 - `Sampling: core.ImageSamplingNearest` 让像素画保持清晰。
-- 给图片设置尺寸，或在来源中给出尺寸：都没有时它是 0×0。
-- GIF 和 WebP 动画会播放；SVG 在任何尺寸下都清晰。
+- 给图片设置尺寸，或在来源中给出正的有限尺寸：都没有（或尺寸无效）时它是 0×0。文件名末尾的 `@2x` 或 `@1.5x` 仅在写成普通正十进制数时按比例换算像素与点，其余后缀按每点 1 像素加载。
+- GIF、WebP 和 APNG 动画默认播放；设 `Still: true` 只解码首帧而不播放帧动画，或用 `StillFunc` 跟随状态（如列表复用行切换到另一张图片时）。SVG 在任何尺寸下都清晰。
 - `core.RasterizeSVG` 用纯 Go 在任意 goroutine 上把 SVG 文档按固定尺寸（单边不超过 8192、总像素不超过 16 Mi，忽略 `<text>`）栅格化为预乘 RGBA 像素，按 `preserveAspectRatio` 缩放居中，可交给 `core.ImageSource.Pixels` 显示。
 - 如果要[从 SVG 生成 PNG 应用图标](building/configuration.md#从-svg-生成图标)，用 `image/svg.Rasterize` 直接传入 SVG 字节，它会把 `<text>` 等不支持的特性作为错误报告，而不是静默略过。
 
@@ -119,7 +119,7 @@ ui.Image{
 
 ## 不依赖视图解码
 
-`core.DecodeImage` 和 `core.DecodeImageFile` 在任意 goroutine 上用平台自带的解码器解码位图（Apple 平台用 ImageIO，Linux 用 glycin，Windows 用 WIC），输出预乘 sRGB；Linux 和 Windows 会回退到 Go 解码器，其余目标返回 `core.ErrImageDecodeUnsupported`。Apple 平台和 glycin 对所有格式都按方向摆正，WIC 和 Go 解码器只按 EXIF 方向摆正 JPEG。`core.ProbeImage` 和 `core.ProbeImageFile` 不请求帧，只读出解码后会得到的尺寸：
+`core.DecodeImage` 和 `core.DecodeImageFile` 在任意 goroutine 上用平台自带的解码器解码位图（Apple 平台用 ImageIO，Linux 用 glycin，Windows 用 WIC，Android 用运行时的 `ImageDecoder`），输出预乘 sRGB；Linux 和 Windows 会回退到 Go 解码器，其余目标返回 `core.ErrImageDecodeUnsupported`。Apple 平台、glycin 和 `ImageDecoder` 对所有格式都按方向摆正，WIC 和 Go 解码器只按 EXIF 方向摆正 JPEG。`core.ProbeImage` 和 `core.ProbeImageFile` 不请求帧，只读出解码后会得到的尺寸：
 
 ```go
 decoded, err := core.DecodeImageFile(ctx, path, core.DecodeImageOptions{MaxEdge: 1024})
@@ -128,7 +128,7 @@ if err == nil {
 }
 ```
 
-- `DecodeImageOptions.MaxEdge` 限制长边的像素数，`MaxPixels` 限制缩放前的源像素数，在所有平台上最多为 `1 << 26`（为零或更大时用 `1 << 26`）。
+- `DecodeImageOptions.MaxEdge` 限制长边的像素数，`MaxPixels` 限制缩放前的源像素数，在所有平台上最多为 `12032 * 9024`，容得下 1.08 亿像素的照片（为零或更大时用这个上限）。
 - `DecodedImage` 包含 `Image` 以及原始的 `Width` 和 `Height`。
 - 失败时的错误包装 `core.ImageDecode`，文件读取失败时包装 `core.ImageNetwork`，和图片加载的错误一致；`errors.Is` 仍能匹配 `core.ErrImageDecodeUnsupported` 和 `core.ErrImageTooLarge`。
 - Linux 和 Windows 还能读取 BMP。

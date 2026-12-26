@@ -53,6 +53,12 @@ cx.SetClipboard(token, core.ClipboardOptions{Sensitive: true, Expire: time.Minut
 ```
 
   iOS expires it itself, even once the app is suspended; elsewhere the engine empties it while the app runs, whichever of the app's windows copied it. Android lets an app check the clipboard only while it has the input focus, so an expiry that falls while the app is in the background empties it when the app returns to the foreground. Copying again, the same text included, cancels the earlier expiry. The web has no mark and expires it only where the page may already read the clipboard; HarmonyOS and mini programs do neither yet. A test reads the mark in `App.ClipboardSensitive` and sees the clipboard empty once `Advance` passes the expiry.
+- `ClipboardOptions.HTML` puts the same content with its formatting beside the text, so a rich text editor pastes the one and a plain field the other. HarmonyOS, mini programs and the terminal take the text alone:
+
+```go
+cx.SetClipboard("Hello", core.ClipboardOptions{HTML: "<b>Hello</b>"})
+```
+
 - `ClipboardOptions.Done` hears what became of a write: `ClipboardWritten` or `ClipboardFailed` where the system says (macOS, Windows and the web), `ClipboardFailed` on tvOS and watchOS, which have no clipboard, `ClipboardRequested` at once where it does not (iOS, Android, Linux, HarmonyOS, mini programs and the terminal). In tests it is `ClipboardWritten`:
 
 ```go
@@ -97,7 +103,7 @@ cx.Share(core.ShareOptions{
 }, func(shown bool, err error) {})
 ```
 
-- `mobile.OnShared` receives what other apps share to yours ([incoming shares](building/integration.md#incoming-shares-on-ios)).
+- `mobile.OnShared` receives what other apps share to yours, including `SharedItem.Subject` alongside shared text when provided ([incoming shares](building/integration.md#incoming-shares-on-ios)).
 - On desktops, `desktop.RevealFile` shows a file in Finder or Explorer, and `desktop.TrashFile` moves it to the Trash.
 - `desktop.QuickLook` previews files on macOS, Windows and GNOME:
 
@@ -121,17 +127,19 @@ if desktop.CanLookUp(cx) {
 
 ## Native menu icons
 
-`desktop.MenuItem.Icon` shows an icon in application, Dock, tray and popup menus. A one-color SVG follows the menu's text color.
+`desktop.MenuItem.Icon` shows an icon in application, Dock, tray and popup menus. A one-color SVG follows the menu's text color. `desktop.MenuItem.Symbol` names an SF Symbol on macOS and iOS (falling back to `Icon` if the symbol name is unavailable or on other targets).
 
 ```go
 desktop.SetApplicationMenu(cx, []desktop.MenuItem{{
 	Label: "File",
 	Items: []desktop.MenuItem{
-		{Label: "Open Folder…", Icon: desktop.MenuIcon{SVG: lucide.Folder()}, OnSelect: openFolder},
+		{Label: "Open Folder…", Symbol: "folder", Icon: desktop.MenuIcon{SVG: lucide.Folder()}, OnSelect: openFolder},
 		{Label: "Export", Icon: desktop.MenuIcon{Data: exportPNG, Template: true}, OnSelect: exportFile},
 	},
 }})
 ```
+
+Package `desktop/locales` provides localized titles for standard menus (`File`, `Edit`, `View`, `Window`, `Help`, `Services`, `Speech`) in the app's language.
 
 ## Lifecycle and the device
 
@@ -149,7 +157,7 @@ cx.OnQuit(func(ctx context.Context) { saveDraft(ctx) })
 - `desktop.FrontmostApp` says which app is in front, for desktop pets and time trackers.
 - `cx.Env().DeviceName()` and `DeviceModel()` identify the device.
 - `cx.Env().DisplayServer()` reports `"x11"` or `"wayland"` from GDK's display on Linux, and is empty elsewhere.
-- `core.NativeRuntime()` reports the UI font, generic font matches, fontconfig and HarfBuzz versions, and image decoders such as glycin's formats or why it is off, for an app's diagnostics; other targets report nothing yet.
+- `core.NativeRuntime()` reports the UI font, generic font matches, fontconfig and HarfBuzz versions, and image decoders such as glycin's formats or why it is off, for an app's diagnostics. Windows reports the WIC decoders installed, macOS and iOS the formats ImageIO reads and Android those `ImageDecoder` reads, and none of them reports fonts; other targets report nothing yet.
 - `cx.Env().HardwareConcurrency()` and `DeviceMemoryGB()` report logical CPU cores and approximate RAM in GiB (from `navigator` on the web, 0 when absent, and native equivalents elsewhere).
 - `cx.Env().ThermalState()` and `LowPowerMode()` help an app ease its work.
 - `cx.OnMemoryPressure` runs on the engine goroutine when the system warns that memory is short (`core.MemoryPressureWarning` or `core.MemoryPressureCritical`), until the scope ends. After all handlers return, NSGo drops its own rebuildable caches (unkept image caches and idle decoded sounds) and returns unused heap memory with `runtime/debug.FreeOSMemory`:

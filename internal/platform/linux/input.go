@@ -42,6 +42,8 @@ const (
 	gdkHyperR = 0xffee
 	gdkKP0    = 0xffb0
 	gdkKP9    = 0xffb9
+	// gdkUnicode marks a keyval that is a Unicode code point.
+	gdkUnicode = 0x01000000
 )
 
 // GDK modifier bits.
@@ -134,6 +136,11 @@ func clickPressedCallback(gesture uintptr, n int32, x, y float64, data uintptr) 
 		return
 	}
 	if p != nil {
+		// Claim the click on the popover so GTK4 does not bubble it up the
+		// widget hierarchy to w.surface after the menu handles (and closes) it.
+		if gesture != 0 && gtkGestureSetState != nil {
+			gtkGestureSetState(gesture, gestureClaimed)
+		}
 		// Presses on a popup painter never reach native widgets in w.surface:
 		// focus an enabled KindInput inside the popup itself on primary click,
 		// and never let a native widget behind the popup in w.surface swallow
@@ -146,13 +153,17 @@ func clickPressedCallback(gesture uintptr, n int32, x, y float64, data uintptr) 
 			w.pressConsumed, w.pressedDown, w.pressFrom, w.dragOut.from = true, false, nil, nil
 			return
 		}
-	} else if w.nativeAt(gtkWidgetPick(w.surface, x, y, gtkPickDefault)) {
-		// Presses on a field, a page or a video's controls in w.surface are
-		// theirs, even where they bubble up here; still notify open popups
-		// listening for presses outside them.
-		w.pressOutside(at)
-		w.pressConsumed, w.pressedDown, w.pressFrom, w.dragOut.from = true, false, nil, nil
-		return
+	} else {
+		touch := button == 1 && (isTouch(device) || w.currentEvent != 0 && gdkEventGetEventType(w.currentEvent) == gdkTouchBegin)
+		_, _, onTouchHandle := w.hitTouchSelectionHandle(at)
+		if !(touch && onTouchHandle) && w.nativeAt(gtkWidgetPick(w.surface, x, y, gtkPickDefault)) {
+			// Presses on a field, a page or a video's controls in w.surface are
+			// theirs, even where they bubble up here; still notify open popups
+			// listening for presses outside them.
+			w.pressOutside(at)
+			w.pressConsumed, w.pressedDown, w.pressFrom, w.dragOut.from = true, false, nil, nil
+			return
+		}
 	}
 	if w.embedded && w.focusedView() == nil {
 		// A host's widget takes the keys once pressed. A focused control in it already has them, and grabbing the surface would blur it.
@@ -169,9 +180,7 @@ func popupInputTarget(popup *view, at driver.Point) *view {
 		return nil
 	}
 	target := viewAt(popup, at, func(v *view) bool {
-		return v.kind == driver.KindInput || v.events.Has(driver.EventPress) ||
-			v.events.Has(driver.EventLongPress) || v.events.Has(driver.EventPressDown) ||
-			v.events.Has(driver.EventPressUp)
+		return v.kind == driver.KindInput || v.pressesAt(at)
 	})
 	if target != nil && target.kind == driver.KindInput {
 		return target
@@ -192,9 +201,13 @@ func (w *window) pointerDown(at driver.Point, button uint32, device uintptr, sta
 }
 
 func (w *window) pointerDownAt(at driver.Point, button uint32, device uintptr, state uint32, clicks int, fromPopup bool) {
+	w.endFloatingDrag()
 	w.shieldScroll.reset()
 	w.lastPointer, w.pressConsumed, w.pressedDown, w.pressDownView, w.windowMove = at, false, false, nil, nil
-	w.pressFrom = w.pressTarget(at)
+	w.pressFrom = nil
+	if button == 1 {
+		w.pressFrom = w.pressTarget(at) // the other buttons press nothing
+	}
 	// Only this press may drag files out: panDown notes its view, and a press that returns before it (a braked touch, a scroll bar, a text selection) leaves none.
 	w.dragOut.from = nil
 	// On X11 the released GTK 4 gives a touch's events the core pointer as their device, whose source is the mouse, so a touch is also known by its event's type.
@@ -232,7 +245,7 @@ func (w *window) pointerDownAt(at driver.Point, button uint32, device uintptr, s
 		w.lastClick = target
 		clicks -= w.clickSkip
 	}
-	w.down = driver.Event{Modifiers: modifiers(state), Count: uint32(max(clicks, 1)), Page: at}
+	w.down = driver.Event{Modifiers: modifiers(state), Count: uint32(max(clicks, 1)), Page: at, Pointer: panPointerKind(touch, device)}
 	braked := false
 	if touch {
 		braked = w.touchDown(at)
@@ -256,7 +269,8 @@ func (w *window) pointerDownAt(at driver.Point, button uint32, device uintptr, s
 		w.panning = nil
 		return
 	}
-	if button == 1 && w.pressBar(at) {
+	// A finger scrolls the content instead: no bar shows for it to take.
+	if button == 1 && !touch && w.pressBar(at) {
 		w.cancelTouches()
 		w.pressConsumed = true
 		w.pressFrom = nil
@@ -268,11 +282,20 @@ func (w *window) pointerDownAt(at driver.Point, button uint32, device uintptr, s
 		w.pressConsumed = true
 		return
 	}
+	if button == 1 && touch {
+		if w.touchSelectDown(at) {
+			w.cancelTouches()
+			w.pressConsumed = true
+			w.touching = nil
+			w.panning = nil
+			return
+		}
+	}
 	if button == 1 && !touch {
-		if took, onLink := w.selectPress(at, w.down.Modifiers, clicks); took || onLink {
+		if took, onPress := w.selectPress(at, w.down.Modifiers, clicks); took || onPress {
 			w.pressConsumed = took
 			w.panning = nil
-			if onLink {
+			if onPress {
 				w.pressedDown = true
 				w.pressEdge(driver.EventPressDown, at)
 				w.startLongPress(at)
@@ -294,19 +317,24 @@ func (w *window) pointerDownAt(at driver.Point, button uint32, device uintptr, s
 }
 
 // keepsFocusOnPress reports whether a press at at hits a NoFocus interactive
-// view (such as a suggestion row or toolbar button) that should leave a
-// focused text field undisturbed.
+// view (such as a suggestion row or toolbar button) or a menu item that should
+// leave a focused text field undisturbed.
 func (w *window) keepsFocusOnPress(at driver.Point) bool {
 	root := w.view(w.root)
 	if root == nil {
 		return false
 	}
 	v := viewAt(root, at, func(v *view) bool {
-		m := v.events
-		return v.kind == driver.KindInput || v.kind == driver.KindWeb ||
-			m.Has(driver.EventPress) || m.Has(driver.EventLongPress) || m.Has(driver.EventPressDown) || m.Has(driver.EventPressUp)
+		return v.kind == driver.KindInput || v.kind == driver.KindWeb || v.pressesAt(at)
 	})
-	return v != nil && v.viewProps().NoFocus
+	if v == nil {
+		return false
+	}
+	p := v.viewProps()
+	return p.NoFocus ||
+		p.Role == driver.RoleMenuItem ||
+		p.Role == driver.RoleMenuItemCheckbox ||
+		p.Role == driver.RoleMenuItemRadio
 }
 
 // pressEdge reports kind, a press going down or up at at, to the innermost
@@ -327,8 +355,7 @@ func (w *window) pressEdge(kind driver.EventKind, at driver.Point) {
 			return
 		}
 		v = viewAt(root, at, func(v *view) bool {
-			m := v.events
-			return m.Has(driver.EventPress) || m.Has(driver.EventLongPress) || m.Has(driver.EventPressDown) || m.Has(driver.EventPressUp)
+			return v.pressesAt(at)
 		})
 		if kind == driver.EventPressDown {
 			w.pressDownView = v
@@ -361,8 +388,7 @@ func (w *window) canReleasePress(v *view) bool {
 	inScope := scope == nil || scope == root
 	reachedRoot := false
 	for cur := v; cur != nil; cur = cur.parent {
-		if cur.deleted || cur.viewProps().Disabled || cur.viewStyle().Hidden ||
-			(cur.kind != driver.KindModal && cur.shownStyle().Opacity <= 0) {
+		if hidden, transparent := cur.PointerVisibility(); cur.deleted || cur.viewProps().Disabled || hidden || transparent {
 			return false
 		}
 		pe := cur.viewProps().PointerEvents
@@ -377,13 +403,17 @@ func (w *window) canReleasePress(v *view) bool {
 			break
 		}
 	}
-	return reachedRoot && inScope
+	return reachedRoot && (inScope || above(v, scope))
 }
 
 func clickReleasedCallback(gesture uintptr, n int32, x, y float64, data uintptr) {
+	p := overlayPopups[data]
 	w, x, y := popupInput(data, x, y)
 	if w == nil || w.closing.Load() || w.ignoreTestInput() {
 		return
+	}
+	if p != nil && gesture != 0 && gtkGestureSetState != nil {
+		gtkGestureSetState(gesture, gestureClaimed)
 	}
 	w.noteInputController(gesture)
 	at := driver.Point{X: driver.Points(x), Y: driver.Points(y)}
@@ -393,12 +423,14 @@ func clickReleasedCallback(gesture uintptr, n int32, x, y float64, data uintptr)
 
 // pointerUp follows the release of a press at surface point at.
 func (w *window) pointerUp(at driver.Point) {
+	w.endFloatingDrag()
 	if w.captionRelease(at, 1) {
 		w.windowMove, w.dragOut.from = nil, nil
 		return
 	}
 	w.windowMove, w.dragOut.from = nil, nil // a press released short of GTK's drag threshold drags nothing later
 	w.selectUp()
+	w.touchSelectUp()
 	w.touch(w.fingers.Up(at))
 	w.cancelLongPress()
 	if w.pressedDown {
@@ -414,6 +446,17 @@ func (w *window) pointerUp(at driver.Point) {
 	if v := w.pressTarget(at); v != nil && v == from && w.canReleasePress(v) {
 		w.pressOn(v, at)
 	}
+}
+
+// endPress ends the press in progress as something else takes it at at, such as a pan: the view it went down on hears it go up, and no long press, touch selection or press on its release follows.
+func (w *window) endPress(at driver.Point) {
+	w.cancelLongPress()
+	w.cancelTouchSelect()
+	if w.pressedDown {
+		w.pressedDown = false
+		w.pressEdge(driver.EventPressUp, at)
+	}
+	w.pressConsumed = true
 }
 
 func motionCallback(controller uintptr, x, y float64, data uintptr) {
@@ -447,8 +490,9 @@ func leaveCallback(controller uintptr, data uintptr) {
 	if w == nil || w.ignoreTestInput() {
 		return
 	}
+	w.endFloatingDrag()
 	w.pointerIn = false
-	w.wheelGesture = false
+	w.letWheelGo()
 	w.wheelLast = time.Time{}
 	if w.wheelMotion == nil {
 		w.wheeled = nil
@@ -456,14 +500,8 @@ func leaveCallback(controller uintptr, data uintptr) {
 	if w.caption.pressed == caption.None {
 		w.setCaptionHover(caption.None)
 	}
-	if old := w.cursorEdge; old != nil {
-		w.cursorEdge = nil
-		w.setCursor(old)
-	}
-	if old := w.cursorText; old != nil {
-		w.cursorText = nil
-		w.setCursor(old)
-	}
+	w.cursorText = nil
+	w.clearGrabCursorWidget()
 	w.hoverViews()
 	if w.barDrag == nil {
 		w.hoverBars(driver.Point{X: -1, Y: -1})
@@ -484,13 +522,21 @@ func dragUpdateCallback(gesture uintptr, offsetX, offsetY float64, data uintptr)
 		return
 	}
 	if w.windowMove != nil {
-		if math.Hypot(offsetX, offsetY) > windowMoveSlop {
-			w.moveWindow()
+		if w.windowMove.dragging || math.Hypot(offsetX, offsetY) > windowMoveSlop {
+			if w.floatingLayer || w.floating && w.unmanaged {
+				w.dragFloating(offsetX, offsetY)
+			} else {
+				w.moveWindow()
+			}
 		}
 		return
 	}
 	if w != nil && math.Hypot(offsetX, offsetY) > longPressSlop {
 		w.cancelLongPress()
+		w.cancelTouchSelect()
+	}
+	if w != nil && w.touchSelectDrag(driver.Point{X: w.down.Page.X + driver.Points(offsetX), Y: w.down.Page.Y + driver.Points(offsetY)}) {
+		return
 	}
 	if w != nil && w.selectDrag(driver.Point{X: w.down.Page.X + driver.Points(offsetX), Y: w.down.Page.Y + driver.Points(offsetY)}) {
 		return
@@ -530,6 +576,7 @@ func dragUpdateCallback(gesture uintptr, offsetX, offsetY float64, data uintptr)
 		}
 		screen = w.panScreenPoint(now, gesture)
 		g.active = true
+		w.endPress(now)
 		g.lastPage = now
 		g.lastScreen = screen
 		w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureBegan, Point: d, Position: g.v.local(now), PagePosition: now, ScreenPosition: screen, Pointer: g.pointer})
@@ -553,8 +600,10 @@ func dragEndCallback(gesture uintptr, offsetX, offsetY float64, data uintptr) {
 		return
 	}
 	// GTK's click gesture may not report a release that moved, which ends a press that never moved the window too.
+	w.endFloatingDrag()
 	w.windowMove = nil
 	w.selectUp()
+	w.touchSelectUp()
 	if w != nil && w.touchUp() {
 		return
 	}
@@ -587,6 +636,7 @@ func dragEndCallback(gesture uintptr, offsetX, offsetY float64, data uintptr) {
 	screen := w.panScreenPoint(now, gesture)
 	if !g.active {
 		g.active = true
+		w.endPress(now)
 		w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureBegan, Point: d, Position: g.v.local(now), PagePosition: now, ScreenPosition: screen, Pointer: g.pointer})
 	}
 	w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureEnded, Point: d, Position: g.v.local(now), PagePosition: now, ScreenPosition: screen, Velocity: g.velocity, Pointer: g.pointer})
@@ -599,6 +649,7 @@ func dragCancelCallback(gesture, sequence, data uintptr) {
 	}
 	w.windowMove = nil
 	w.selectUp()
+	w.touchSelectUp()
 }
 
 // cancelPan cancels an in-progress pan when the window loses focus, reporting
@@ -766,8 +817,17 @@ func scrollEndCallback(_, data uintptr) {
 // next scroll outside the gesture finds its view anew, while keeping
 // wheeled for the decelerate callback that follows.
 func (w *window) wheelEnd() {
-	w.wheelGesture = false
+	w.letWheelGo()
 	w.wheelDeclined = false
+}
+
+// letWheelGo ends the touchpad's hold on the view it scrolls, which settles
+// once its turns rest.
+func (w *window) letWheelGo() {
+	if v := w.wheeled; w.wheelGesture && v != nil && !v.deleted && v.wheel.Turning() {
+		w.animate(v)
+	}
+	w.wheelGesture = false
 }
 
 // scrollDecelerateCallback follows a touchpad's fingers lifting at a
@@ -837,6 +897,12 @@ func (w *window) wheelTaken(state uint32, p driver.Point, dx, dy float64, touchp
 		}, nil)
 		for i := len(under) - 1; i >= 0 && under[i].kind != driver.KindScroll; i-- {
 			c := under[i]
+			if !c.viewProps().WheelActivation.Matches(touchpad, dx, dy) {
+				if touchpad && dx == 0 && dy == 0 {
+					return false
+				}
+				continue
+			}
 			ev := w.wheelEventAt(c, p, state)
 			ev.Phase, ev.Precise, ev.Delta = wheelPhase(touchpad, true), touchpad, driver.Point{X: driver.Points(-dx), Y: driver.Points(-dy)}
 			if !w.wheelAnswer(ev) {
@@ -969,6 +1035,15 @@ func keyPressedCallback(controller uintptr, keyval, keycode, state uint32, data 
 		}
 		w.blinkCaret(w.focus)
 	}
+	// Keys go to an input method composing text, as arrows choose its candidates, and the ones it leaves press no binding.
+	composing := w.isComposing()
+	if composing {
+		w.keyMatcher.Reset()
+		if w.forwardKey(controller) {
+			w.chrome.altAlone = false
+			return 1
+		}
+	}
 	if w.inputMenuKey(keyval, state) {
 		return 1
 	}
@@ -978,11 +1053,7 @@ func keyPressedCallback(controller uintptr, keyval, keycode, state uint32, data 
 		w.keyMatcher.Reset()
 		return 1
 	}
-	if w.keyMatcher.Pending(time.Now()) && w.shortcut(keyval, state, repeat) {
-		w.chrome.altAlone = false
-		return 1
-	}
-	if w.selectKey(keyval, state) || w.shortcut(keyval, state, repeat) || w.canvasPartKey(keyval, state, repeat) || w.controlKey(keyval, state, repeat) {
+	if !composing && w.shortcut(keycode, keyval, state, repeat) || w.selectKey(keyval, state) || w.canvasPartKey(keyval, state, repeat) || w.controlKey(keyval, state, repeat) {
 		w.chrome.altAlone = false
 		return 1
 	}
@@ -994,6 +1065,9 @@ func keyPressedCallback(controller uintptr, keyval, keycode, state uint32, data 
 	}
 	if state&(gdkControl|gdkAlt|gdkSuper|gdkMeta) == 0 && (w.focusedWeb() != nil || w.focus != nil && keyval != gdkEscape) {
 		return 0 // the page's keys, Escape among them, and the field's
+	}
+	if keyval == gdkEscape && composing {
+		return 0 // the composition's, never a way back
 	}
 	if keyval == gdkEscape {
 		// Escape goes back from a field too, which still has the focus as the engine routes the back, then leaves it.
@@ -1008,6 +1082,15 @@ func keyPressedCallback(controller uintptr, keyval, keycode, state uint32, data 
 		return 1
 	}
 	return 0
+}
+
+// forwardKey hands the key controller is reporting to the focused editor, whose input method hears it first, and reports whether either took it.
+func (w *window) forwardKey(controller uintptr) bool {
+	if controller == 0 || w.focus == nil {
+		return false // a test host's key, which no input method hears
+	}
+	widget := editorWidget(w.focus)
+	return widget != 0 && gtkEventControllerKeyForward(controller, widget) != 0
 }
 
 // setupInputs adds GTK's event controllers to the surface and the
@@ -1032,7 +1115,29 @@ func (w *window) setupInputs() {
 		gtkWidgetAddController(w.surface, focus)
 	} else {
 		gtkWidgetAddController(w.win, keys)
+		// GTK's own title bar is in the window beside the surface.
+		frame := gtkGestureClickNew()
+		gtkGestureSingleSetButton(frame, 0)
+		gtkEventControllerSetPropagationPhase(frame, propagationPhaseCapture)
+		gSignalConnect(frame, "pressed", cbFramePressed, w.handle)
+		gtkWidgetAddController(w.win, frame)
 	}
+}
+
+// cbFramePressed hears the presses in the GtkWindow (setupInputs).
+var cbFramePressed = newCallback(framePressedCallback)
+
+// framePressedCallback reports a press on the window's title bar as outside its overlays; the surface's controllers follow those in it.
+func framePressedCallback(gesture uintptr, n int32, x, y float64, data uintptr) {
+	w := windowOf(data)
+	if w == nil || w.closing.Load() || w.ignoreTestInput() {
+		return
+	}
+	var at graphenePoint
+	if gtkWidgetComputePoint(w.win, w.surface, &graphenePoint{float32(x), float32(y)}, &at) == 0 || at.y >= 0 {
+		return
+	}
+	w.pressOutside(driver.Point{X: driver.Points(at.x), Y: driver.Points(at.y)})
 }
 
 // setupPointerInputs adds the controllers of the pointer, touches and
@@ -1095,7 +1200,12 @@ func (w *window) hitEvent(p driver.Point, kind driver.EventKind) *view {
 	if root == nil {
 		return nil
 	}
-	return viewAt(root, p, func(v *view) bool { return v.events.Has(kind) })
+	return viewAt(root, p, func(v *view) bool {
+		if kind == driver.EventLongPress && v.linkText() {
+			return v.events.Has(kind) && v.linkAt(p)
+		}
+		return v.events.Has(kind)
+	})
 }
 
 func panPointerKind(touch bool, device uintptr) driver.PointerKind {
@@ -1269,8 +1379,11 @@ func pinchTimeoutCallback(data uintptr) int32 {
 
 // windowMove is a press of the first button on a window drag region, at surface point at, that moves the window once the pointer travels past windowMoveSlop, as GTK's own GtkWindowHandle does. A move started as the button goes down takes the pointer from the window on Wayland, so the next press would start a new row of clicks and a double click could never be told.
 type windowMove struct {
-	device uintptr
-	at     driver.Point
+	dragging bool
+	tick     uint32
+	dx, dy   int32
+	device   uintptr
+	at       driver.Point
 }
 
 // windowMoveSlop is how far a press on a window drag region travels before it moves the window, in points, as GTK's drag threshold.
@@ -1379,12 +1492,16 @@ func (w *window) beginWindowResize(button uint32, device uintptr, at driver.Poin
 	if surface == 0 {
 		return false
 	}
-	gdkToplevelBeginResize(surface, edge, device, 1, float64(at.X), float64(at.Y), 0)
+	x, y := w.gdkPosition(at)
+	gdkToplevelBeginResize(surface, edge, device, 1, x, y, 0)
 	return true
 }
 
 // beginWindowDrag takes a press of button that is in a window drag region and not on a nearer control: the second press of a double click does what the desktop's title bars do, and another press of the first button moves the window once it is dragged.
 func (w *window) beginWindowDrag(button uint32, device uintptr, at driver.Point) bool {
+	if w.kind == driver.SurfacePanel && !w.floating {
+		return false
+	}
 	root := w.view(w.root)
 	if root == nil || button != 1 {
 		return false
@@ -1394,7 +1511,7 @@ func (w *window) beginWindowDrag(button uint32, device uintptr, at driver.Point)
 		return false
 	}
 	if control := viewAt(root, at, func(v *view) bool {
-		return v.events.Has(driver.EventPress) || v.events.Has(driver.EventPan) || v.dragsFiles() || v.kind == driver.KindInput || v.kind == driver.KindWeb
+		return driver.TakesPress(v.kind, v.events, v.viewProps())
 	}); control != nil && control != drag && descendant(control, drag) {
 		return false
 	}
@@ -1414,8 +1531,16 @@ func (w *window) beginWindowDrag(button uint32, device uintptr, at driver.Point)
 func (w *window) moveWindow() {
 	m := w.windowMove
 	w.windowMove = nil
+	if w.kind == driver.SurfacePanel && w.floating {
+		w.panelFramed = false
+		w.panelSide = driver.WindowPlaceDefault
+	}
 	if surface := gtkNativeGetSurface(gtkWidgetGetNative(w.surface)); surface != 0 {
-		gdkToplevelBeginMove(surface, m.device, 1, float64(m.at.X), float64(m.at.Y), 0)
+		x, y := w.gdkPosition(m.at)
+		gdkToplevelBeginMove(surface, m.device, 1, x, y, 0)
+		w.endPress(m.at)
+		w.touch(w.fingers.Up(m.at))
+		w.releaseTaken(m.at)
 	}
 }
 
@@ -1497,7 +1622,7 @@ type heldKey struct {
 
 // keyEvent names a key going down or up as KeyEvent does, with the modifiers held in state, and says whether it is a modifier alone. GDK's state at a press holds the modifiers held before it, so a modifier going down adds its own bit, and at a release still holds the modifier going up, which takes its own bit out unless another key of the same modifier stays down (the two Shifts).
 func (w *window) keyEvent(keycode, keyval, state uint32, down bool) (name string, mods driver.Modifiers, modifier bool) {
-	name = keyName(keyval, state&gdkShift != 0)
+	name = w.pressName(keycode, keyval, state)
 	if m, ok := modifierKeyvals[keyval]; ok {
 		name, modifier = m.name, true
 		if down {
@@ -1830,6 +1955,15 @@ func (w *window) mouseButtonUp(btn driver.MouseButton, at driver.Point, mods dri
 	}
 }
 
+// releaseTaken reports the first button coming up at at when its release goes to a drag that took the pointer from the window.
+func (w *window) releaseTaken(at driver.Point) {
+	if _, held := w.mouseHeld[driver.MouseButtonLeft]; held {
+		w.mouseButtonUp(driver.MouseButtonLeft, at, modifiers(w.pointerState))
+	}
+	w.pointerState &^= gdkButton1
+	w.clearGrabCursorWidget()
+}
+
 // releaseMouseButtons reports every held mouse button coming up with zero modifiers and clicks when the window loses focus.
 func (w *window) releaseMouseButtons() {
 	if w.engine == nil {
@@ -1845,31 +1979,15 @@ func (w *window) releaseMouseButtons() {
 
 // shortcut reports a key press matching the app's keymap or the
 // application menu's shortcuts, and whether it took it.
-func (w *window) shortcut(keyval, state uint32, repeat bool) bool {
-	name := keyName(keyval, state&gdkShift != 0)
+func (w *window) shortcut(keycode, keyval, state uint32, repeat bool) bool {
+	name := w.pressName(keycode, keyval, state)
 	if name == "" {
 		return false
 	}
 	editing := w.focus != nil || w.focusedWeb() != nil
-	var names []string
-	ctrl, alt := state&gdkControl != 0, state&gdkAlt != 0
-	shift, meta := state&gdkShift != 0, state&(gdkSuper|gdkMeta) != 0
-	for _, control := range []string{"mod", "ctrl"} {
-		var parts []string
-		if ctrl {
-			parts = append(parts, control)
-		}
-		if alt {
-			parts = append(parts, "alt")
-		}
-		if shift {
-			parts = append(parts, "shift")
-		}
-		if meta {
-			parts = append(parts, "meta")
-		}
-		names = append(names, strings.Join(append(parts, name), "+"))
-	}
+	code := keyCode(keycode)
+	w.keyNaming.Saw(name)
+	names := w.keyNaming.ShortcutNames(name, code, modifiers(state), false)
 	var focus driver.KeyUse
 	if editing {
 		focus = driver.KeyUseText
@@ -1932,6 +2050,38 @@ func modifierState(mods driver.Modifiers) uint32 {
 	return state
 }
 
+// keypadNames are the keypad's keys but its digits and Enter: those that type a character, and those Num Lock off makes of the digits and the point.
+var keypadNames = map[uint32]string{
+	0xffaa: "*", gdkKPAdd: "+", 0xffac: ",", 0xffad: "-", 0xffae: ".", 0xffaf: "/", 0xffbd: "=",
+	0xff95: "home", 0xff96: "left", 0xff97: "up", 0xff98: "right", 0xff99: "down",
+	0xff9a: "pageup", 0xff9b: "pagedown", 0xff9c: "end", 0xff9e: "insert", 0xff9f: "delete",
+}
+
+// keyvalRune returns the character of a keyval, or 0 for none: Latin-1's and Unicode's keyvals hold theirs, and GDK knows the ones of the older sets, such as Cyrillic's.
+func keyvalRune(keyval uint32) rune {
+	switch {
+	case keyval < 0x100:
+		return rune(keyval)
+	case keyval&0xff000000 == gdkUnicode:
+		return rune(keyval &^ gdkUnicode)
+	case gdkKeyvalToUnicode == nil:
+		return 0
+	}
+	return rune(gdkKeyvalToUnicode(keyval))
+}
+
+// pressName names the key at keycode, whose press gave keyval with state: by the character the keyboard layout types there without modifiers, or by the keyval, as if on a US keyboard, where the layout does not say, as for a test host's key.
+func (w *window) pressName(keycode, keyval, state uint32) string {
+	if state&gdkShift != 0 && keyvalRune(keyval) > ' ' {
+		if plain, ok := unshiftedKeyval(w, keycode, keyval, state); ok {
+			if name := keyName(plain, false); name != "" {
+				return name
+			}
+		}
+	}
+	return keyName(keyval, state&gdkShift != 0)
+}
+
 // keyName names a keyval as core.NormalizeKey does, or "" for a key it
 // has no name for.
 func keyName(keyval uint32, shifted bool) string {
@@ -1972,13 +2122,13 @@ func keyName(keyval uint32, shifted bool) string {
 		return "f" + itoa(int(keyval-gdkF1)+1)
 	case keyval >= gdkKP0 && keyval <= gdkKP9:
 		return itoa(int(keyval - gdkKP0))
-	case keyval == gdkKPAdd:
-		return "+"
+	case keypadNames[keyval] != "":
+		return keypadNames[keyval]
 	case keyval >= 0xfe00 && keyval <= 0xffff:
 		// Function and modifier keys, whose keyvals are no characters.
 		return ""
 	}
-	r := rune(keyval)
+	r := keyvalRune(keyval)
 	if unicode.IsPrint(r) && r != ' ' {
 		if shifted {
 			r = unshifted(r)
@@ -2152,6 +2302,11 @@ func (w *window) shieldEvent(event uintptr, fromPopup bool) bool {
 		}
 		return false
 	}
+	if !fromPopup && popupEv {
+		// The popover has its own capture shield; skip w.surface's copy so
+		// popup events are not handled twice.
+		return false
+	}
 	fromPopup = fromPopup || popupEv
 	if typ == gdkMotionNotify || typ == gdkButtonPress || typ == gdkButtonRelease {
 		w.noteDevice(event, at)
@@ -2192,8 +2347,9 @@ func (w *window) shieldEvent(event uintptr, fromPopup bool) bool {
 			mods := modifiers(gdkEventGetModifierState(event))
 			if typ == gdkButtonPress {
 				native := false
+				var picked uintptr
 				if !fromPopup {
-					picked := gtkWidgetPick(w.surface, float64(at.X), float64(at.Y), gtkPickDefault)
+					picked = gtkWidgetPick(w.surface, float64(at.X), float64(at.Y), gtkPickDefault)
 					native = w.nativeAt(picked)
 					if native && w.hostsControls() {
 						if cv := w.controlAt(picked); cv != nil {
@@ -2202,6 +2358,10 @@ func (w *window) shieldEvent(event uintptr, fromPopup bool) bool {
 							}
 						}
 					}
+					if !native && w.grabCursorWidget == 0 && picked != 0 && picked != w.surface {
+						w.setGrabCursorWidget(picked)
+					}
+					native = native && !w.entryCovered(picked, at)
 				}
 				absorbed := native
 				if !absorbed && btn == driver.MouseButtonLeft {
@@ -2215,6 +2375,15 @@ func (w *window) shieldEvent(event uintptr, fromPopup bool) bool {
 					w.mouseButtonDown(btn, at, mods)
 				}
 			} else {
+				if w.grabCursorWidget != 0 {
+					rem := gdkEventGetModifierState(event) & gdkButtonsMask
+					if gdkBtn := gdkButtonEventGetButton(event); gdkBtn >= 1 && gdkBtn <= 5 {
+						rem &^= 1 << (7 + gdkBtn)
+					}
+					if rem == 0 {
+						w.clearGrabCursorWidget()
+					}
+				}
 				w.mouseButtonUp(btn, at, mods)
 			}
 		}
@@ -2246,6 +2415,9 @@ func (w *window) shieldEvent(event uintptr, fromPopup bool) bool {
 				shielded = true
 			}
 		}
+	}
+	if !shielded && !fromPopup && typ == gdkButtonPress && len(w.entries) > 0 {
+		shielded = w.entryCovered(gtkWidgetPick(w.surface, float64(at.X), float64(at.Y), gtkPickDefault), at)
 	}
 	switch typ {
 	case gdkTouchpadHold:
@@ -2390,4 +2562,15 @@ func (w *window) eventPointSource(event uintptr) (driver.Point, bool, bool) {
 		return driver.Point{}, false, false
 	}
 	return driver.Point{X: driver.Points(out.x), Y: driver.Points(out.y)}, false, true
+}
+
+// gdkPosition converts surface point at to the native GdkSurface's coordinates, the reverse of eventPointSource: they start outside the window, at the shadow GTK draws around it.
+func (w *window) gdkPosition(at driver.Point) (x, y float64) {
+	native := gtkWidgetGetNative(w.surface)
+	var out graphenePoint
+	if native == 0 || gtkWidgetComputePoint(w.surface, native, &graphenePoint{float32(at.X), float32(at.Y)}, &out) == 0 {
+		return float64(at.X), float64(at.Y)
+	}
+	gtkNativeGetSurfaceTransform(native, &x, &y)
+	return x + float64(out.x), y + float64(out.y)
 }

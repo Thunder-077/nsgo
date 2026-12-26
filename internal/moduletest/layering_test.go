@@ -70,6 +70,9 @@ var layers = []struct {
 	{"internal/fullmatrix", nil},
 	// Color space conversions are arithmetic on the standard library alone.
 	{"internal/colorspace", nil},
+	// The value types, points, sizes and colors, need only color math, so headless code names them through the public geometry package without linking the runtime (#5190).
+	{"internal/geometry", []string{"internal/colorspace"}},
+	{"geometry", []string{"internal/geometry"}},
 	// Static Tailwind class validation shared by core and the nsgo tool without linking core.
 	{"internal/tailwind", nil},
 	{"internal/appdirs", nil},
@@ -83,7 +86,7 @@ var layers = []struct {
 	{"internal/cldr", nil},
 	// The ICU MessageFormat parser and placeholder validator shared by the nsgo tool and i18n is the standard library's alone.
 	{"internal/icumsg", nil},
-	{"internal/driver", []string{"internal/brotli", "internal/colorspace", "internal/keystroke", "internal/mimeinfo", "internal/shaderir"}},
+	{"internal/driver", []string{"internal/brotli", "internal/colorspace", "internal/geometry", "internal/keystroke", "internal/mimeinfo", "internal/shaderir"}},
 	{"internal/dev/locales", []string{"core", "i18n"}},
 	// DevTools hand the automation's agent each surface's batches and events.
 	{"internal/devtools", []string{"internal/driver"}},
@@ -109,14 +112,17 @@ var layers = []struct {
 	{"internal/platform/apple", append([]string{"internal/driver"}, platformShared...)},
 	{"internal/platform/caption", []string{"internal/driver"}},
 	{"internal/platform/canvas2d", []string{"internal/driver", "internal/platform/canvaslang", "internal/platform/canvasmesh", "internal/platform/wasmhost", "internal/platform/webstyle"}},
+	{"internal/platform/canvasdither", []string{"internal/driver"}},
 	{"internal/platform/canvaslang", nil},
 	{"internal/platform/canvasmesh", []string{"internal/driver"}},
-	{"internal/platform/canvasshade", []string{"internal/driver"}},
+	{"internal/platform/canvasshade", []string{"internal/driver", "internal/platform/canvasdither"}},
 	{"internal/platform/canvastest", []string{"internal/driver"}},
 	{"internal/platform/codescan", []string{"internal/driver"}},
+	{"internal/platform/qrpayload", nil},
 	{"internal/platform/field", []string{"internal/driver"}},
 	{"internal/platform/finger", []string{"internal/driver"}},
 	{"internal/platform/fontfile", []string{"internal/driver"}},
+	{"internal/platform/gputest", []string{"gpu"}},
 	{"internal/platform/hover", []string{"internal/driver"}},
 	{"internal/platform/icu", []string{"internal/driver"}},
 	{"internal/platform/imagedecode", []string{"internal/driver", "internal/platform/svgdecode"}},
@@ -153,7 +159,9 @@ var layers = []struct {
 	{"internal/platform/webstorage", []string{"internal/driver"}},
 	{"internal/platform/webstyle", []string{"internal/driver"}},
 	// The OpenGL 3.3/4.3 and OpenGL ES 3.0/3.1 GPU backend shared by Linux and Windows.
-	{"internal/platform/glgpu", []string{"internal/driver", "internal/shaderir/"}},
+	{"internal/platform/glgpu", []string{"internal/driver", "internal/platform/cuda", "internal/shaderir/"}},
+	// CUDA's graphics interop, which Linux's and Windows' backends copy CUDA device memory into textures with.
+	{"internal/platform/cuda", nil},
 	// The headless Vulkan 1.2 compute and VK_KHR_ray_query backend shared by Windows, Linux, and Android.
 	{"internal/platform/vkgpu", []string{"internal/driver", "internal/purego", "internal/shaderir/"}},
 	// The WebGL 2 GPU backend the web's GPU views fall back to and mini games draw with.
@@ -195,7 +203,7 @@ var layers = []struct {
 	{"apple", []string{"internal/platform/apple", "internal/platform/objcblock"}},
 	// The headless GPU link imports the host's backend for its init alone, which sets driver.GPUHeadlessHost and starts nothing.
 	{"gpu/headless", []string{"internal/platform/android", "internal/platform/apple", "internal/platform/linux", "internal/platform/windows"}},
-	{"gpu", []string{"core", "internal/driver", "internal/logging", "internal/shader", "internal/shader/wgsl", "internal/shaderir/"}},
+	{"gpu", []string{"core", "internal/colorspace", "internal/driver", "internal/logging", "internal/shader", "internal/shader/wgsl", "internal/shaderir/"}},
 	{"desktop/locales", []string{"core", "i18n"}},
 	{"desktop", []string{"core"}},
 	{"updater/locales", []string{"core", "i18n"}},
@@ -232,7 +240,7 @@ var diagnostics = "internal/logging"
 var platformShared = []string{
 	"internal/appstartup",
 	"internal/platform/authscheme",
-	"internal/audiosession", "internal/platform/apple", "internal/platform/canvas2d", "internal/platform/canvaslang", "internal/platform/canvasmesh", "internal/platform/canvasshade", "internal/platform/canvastest", "internal/platform/caption", "internal/platform/codescan", "internal/platform/field", "internal/platform/finger",
+	"internal/audiosession", "internal/platform/apple", "internal/platform/canvas2d", "internal/platform/canvasdither", "internal/platform/canvaslang", "internal/platform/canvasmesh", "internal/platform/canvasshade", "internal/platform/canvastest", "internal/platform/caption", "internal/platform/codescan", "internal/platform/cuda", "internal/platform/qrpayload", "internal/platform/field", "internal/platform/finger",
 	"internal/platform/appimage", "internal/platform/fontfile", "internal/platform/hover", "internal/platform/icu", "internal/platform/imagedecode", "internal/platform/svgdecode", "internal/platform/imageload", "internal/platform/knownfolder", "internal/platform/loopback", "internal/platform/menuspeech", "internal/platform/menutext", "internal/platform/objcblock", "internal/platform/perfhud", "internal/platform/picked", "internal/platform/privacy", "internal/platform/queue", "internal/platform/raster", "internal/platform/raster/gofallback", "internal/platform/scrollbar", "internal/platform/shareinbox", "internal/platform/speechd",
 	"internal/platform/ops", "internal/platform/pcmoutput", "internal/platform/textruns", "internal/platform/textselect", "internal/platform/unixinstance", "internal/platform/updatedownload", "internal/platform/updatefeed", "internal/platform/updates", "internal/platform/videoalpha", "internal/platform/videoplay", "internal/platform/viewtree", "internal/platform/vkgpu", "internal/platform/wasmhost", "internal/platform/glgpu", "internal/platform/webgl", "internal/platform/webpcm", "internal/platform/webstorage", "internal/platform/webstyle", "internal/shaderir/",
 }
@@ -245,7 +253,7 @@ var owned = map[string][]string{
 
 // portable lists the packages that build unchanged for every target: no
 // purego, syscall or unsafe.
-var portable = []string{"core", "core/internal/", "attest/appattest", "internal/automation", "internal/appcast", "internal/appdirs", "internal/appstartup", "internal/brotli", "internal/colorspace", "internal/dev/locales", "internal/driver", "internal/keystroke", "internal/mimeinfo", "internal/layout", "internal/shader", "internal/shader/wgsl", "internal/shaderir/", "internal/tailwind", "internal/engine",
+var portable = []string{"core", "core/internal/", "attest/appattest", "geometry", "internal/geometry", "internal/automation", "internal/appcast", "internal/appdirs", "internal/appstartup", "internal/brotli", "internal/colorspace", "internal/dev/locales", "internal/driver", "internal/keystroke", "internal/mimeinfo", "internal/layout", "internal/shader", "internal/shader/wgsl", "internal/shaderir/", "internal/tailwind", "internal/engine",
 	"internal/testhost", "internal/cldr", "internal/icumsg", "project", "targets", "base/", "ui/", "i18n", "keyboard", "mobile", "web", "audio", "devtools", "devtools/locales", "gameservices/verify", "gpu", "desktop", "desktop/locales", "icons/", "image/svg", "nsgotest", "updater", "updater/locales", "updater/updatekey", "internal/updatemanifest", "internal/updatepatch"}
 
 // unportable are the packages among portable's that reach the system: the

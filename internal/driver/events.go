@@ -170,6 +170,8 @@ const (
 	// the press has the bit (AuxClicks follows the press); the core hands
 	// it to the views that listen from the innermost one both share out.
 	EventAuxClick
+	// EventWebFullScreen reports that web view ID's page put an element in full screen (Finished true) or left it (false).
+	EventWebFullScreen
 
 	// eventMaskEnd is one past the last view-subscribable EventKind; it
 	// must stay <= 64 so every maskable kind has its own bit in EventMask.
@@ -355,7 +357,7 @@ const (
 	EventMiniProgramSignIn
 	// EventMediaCommand carries a MediaCommand in Data for publication Count. It has no EventMask bit.
 	EventMediaCommand
-	// EventTrayVisible reports whether tray icon Count can be seen (Finished), as the platform finds it changed: an icon the menu bar has no room for, such as one behind a MacBook's notch, cannot. A platform that never sends it leaves every icon it shows visible. It has no EventMask bit.
+	// EventTrayVisible reports whether tray icon Count can be seen (Finished), as the platform finds it changed: an icon the menu bar has no room for before macOS 27, such as one behind a MacBook's notch, cannot. A platform that never sends it leaves every icon it shows visible. It has no EventMask bit.
 	EventTrayVisible
 	// EventIdleTime answers ItemIdleTime Count. Finished reports availability, and Duration is the time since the user's last input in any app. It has no EventMask bit.
 	EventIdleTime
@@ -484,9 +486,10 @@ const (
 	OverlaySideRight
 )
 
-// SharedItem is text or a file copied from an incoming share.
+// SharedItem is text or a file copied from an incoming share. Subject carries
+// the sender's subject (Android Intent.EXTRA_SUBJECT) for shared text, or "".
 type SharedItem struct {
-	Text, Path, Name, MIME string
+	Text, Subject, Path, Name, MIME string
 }
 
 // SharedDelivery keeps a durable incoming share until an app handler has received it. Acknowledge runs on the engine goroutine after the callback; a backend must schedule any disk I/O elsewhere.
@@ -555,6 +558,10 @@ type Event struct {
 	// Button is the mouse button a mouse event holds down.
 	Button MouseButton
 	Size   Size
+	// Bounds carries a surface-coordinate rectangle when an event reports one
+	// alongside Point/Page (for example an input's selection bounds on
+	// EventContextMenu).
+	Bounds Bounds
 	// Loaded and Total are an image's bytes loaded and expected.
 	Loaded, Total int64
 	Index         int
@@ -664,16 +671,20 @@ type Modifiers struct {
 	// Platform is Command on Apple platforms, the Windows or Super key
 	// elsewhere.
 	Platform bool
+	// AltGraph is the AltGr / level-3 shift modifier when reported by the
+	// platform (such as DOM getModifierState("AltGraph")).
+	AltGraph bool
 }
 
 // HoldsShortcut reports whether a key pressed with m is a shortcut rather
 // than the keyboard navigating or typing: Control, Alt or Platform is held
-// and the key does not type from the layout's AltGr level (altGraph). Such
-// a key reports no ModalityKeyboard, so a shortcut leaves focus-visible as
-// the last pointer or key decided, as browsers' :focus-visible does. Shift
-// alone is navigation, as Shift+Tab and Shift+arrows are.
+// and the key does not type from the layout's AltGr level (altGraph or
+// m.AltGraph). Such a key reports no ModalityKeyboard, so a shortcut leaves
+// focus-visible as the last pointer or key decided, as browsers'
+// :focus-visible does. Shift alone is navigation, as Shift+Tab and
+// Shift+arrows are.
 func (m Modifiers) HoldsShortcut(altGraph bool) bool {
-	return (m.Control || m.Alt || m.Platform) && !altGraph
+	return (m.Control || m.Alt || m.Platform) && !altGraph && !m.AltGraph
 }
 
 // MouseButton is a button of the mouse; the zero value is none.
@@ -748,13 +759,13 @@ func Reach(frame Bounds, props *ViewProps, area Bounds, p Point) (self, children
 	in := frame.Contains(p)
 	if pe != PointerEventsBoxNone {
 		self = in || slop != (Edges{}) && Bounds{
-			Origin: Point{frame.Origin.X - slop.Left, frame.Origin.Y - slop.Top},
-			Size:   Size{frame.Size.Width + slop.Horizontal(), frame.Size.Height + slop.Vertical()},
+			Origin: Point{X: frame.Origin.X - slop.Left, Y: frame.Origin.Y - slop.Top},
+			Size:   Size{Width: frame.Size.Width + slop.Horizontal(), Height: frame.Size.Height + slop.Vertical()},
 		}.Contains(p)
 	}
 	if pe != PointerEventsBoxOnly {
 		children = in || area.Size.Width > 0 && area.Size.Height > 0 && Bounds{
-			Origin: Point{frame.Origin.X + area.Origin.X, frame.Origin.Y + area.Origin.Y}, Size: area.Size,
+			Origin: Point{X: frame.Origin.X + area.Origin.X, Y: frame.Origin.Y + area.Origin.Y}, Size: area.Size,
 		}.Contains(p)
 	}
 	return self, children
@@ -834,6 +845,66 @@ func abs(v Points) Points {
 		return -v
 	}
 	return v
+}
+
+// WheelSource selects which scroll input devices a view's OnWheel considers.
+type WheelSource uint8
+
+const (
+	// WheelAny considers both discrete mouse-wheel notches and continuous
+	// touchpad scrolls.
+	WheelAny WheelSource = iota
+	// WheelNotches considers only discrete mouse-wheel notches; continuous
+	// touchpad gestures pass on to enclosing scroll views.
+	WheelNotches
+	// WheelTouchpad considers only continuous touchpad gestures; discrete
+	// mouse-wheel notches pass on to enclosing scroll views.
+	WheelTouchpad
+)
+
+// WheelActivation restricts which wheel or touchpad scroll gestures a view's
+// OnWheel claims before enclosing scroll views. Zero value claims every wheel
+// and touchpad scroll.
+type WheelActivation struct {
+	// Source selects whether OnWheel considers every scroll, discrete
+	// mouse-wheel notches only, or continuous touchpad gestures only.
+	Source WheelSource
+	// MinHorizontalRatio, when > 0, claims a gesture only when horizontal
+	// movement is at least MinHorizontalRatio times vertical movement
+	// (|dx| >= MinHorizontalRatio * |dy|). Steeper gestures pass through to
+	// enclosing scroll views.
+	MinHorizontalRatio float32
+}
+
+// IsZero reports whether no wheel filter is configured.
+func (a WheelActivation) IsZero() bool {
+	return a.Source == WheelAny && a.MinHorizontalRatio <= 0
+}
+
+// TakesSource reports whether a considers a touchpad gesture (when touchpad is
+// true) or a discrete mouse-wheel turn (when touchpad is false).
+func (a WheelActivation) TakesSource(touchpad bool) bool {
+	switch a.Source {
+	case WheelNotches:
+		return !touchpad
+	case WheelTouchpad:
+		return touchpad
+	default:
+		return true
+	}
+}
+
+// Matches reports whether a wheel or touchpad scroll with delta (dx, dy)
+// satisfies a.
+func (a WheelActivation) Matches(touchpad bool, dx, dy float64) bool {
+	if !a.TakesSource(touchpad) {
+		return false
+	}
+	if a.MinHorizontalRatio > 0 {
+		adx, ady := math.Abs(dx), math.Abs(dy)
+		return adx > 0 && adx >= float64(a.MinHorizontalRatio)*ady
+	}
+	return true
 }
 
 // Touch is one finger of a TouchEvent, or a pen or the mouse a platform

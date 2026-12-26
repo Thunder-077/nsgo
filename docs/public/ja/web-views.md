@@ -24,9 +24,11 @@ tvOS とミニプログラムには Web ビューがありません。そこで�
 ### 権限と制限
 
 - **カメラとマイク**：`Media` を `core.WebCamera`、`core.WebMicrophone` またはその両方にし、`nsgo.yaml` で権限を宣言します（[権限](permissions.md)）。Web では別サイトのページだけが取り込めます。HTML はオリジンなしで読み込まれるため取り込めません。
+- **ポインターロック**：macOS、Windows、Linux、Web では、ゲームや 3D ビューアのために、ページがブラウザと同じようにクリック後にポインターをロックでき、Escape で解除されます。Mac App Store 向けビルド（`nsgo build -channel store`）と iOS は拒否します。WebKit では非公開 API でしか許可できず、App Review で却下されることがあるためです。Android の Web ビューも拒否します。
 - **ページが読み込めるもの**：`Subresources` はスクリプト、画像、リクエストを制限します。自分で書いていない HTML には `&core.WebSubresources{Schemes: []string{"data"}}` など。
 - **ページが移動できる先**：`AllowNavigation` は 1 つのビューを `[]string{"example.com", "*.example.com"}` のようなホストに制限します。対象はソース、`Ref.Load`、トップレベルで移動するページです。`Access` のあるスコープでは、スコープが許可するホストを狭めるだけで広げることはありません。空のリストはすべての Web ページを拒否します。リストにないベース URL は HTML から外れ、`WebViewCapabilities().FilterNavigation` が false のターゲット（Web）では、リストが `"*"` でない限り URL ソースは `core.ErrWebRestrictionUnsupported` で安全側に失敗します。
 - **ポップアップ**：`OnOpenWindow` が新しいウィンドウの要求を受け取ります。URL を自分で開くか無視します。
+- **全画面**：ページと `allow="fullscreen"` を持つフレームは、ブラウザと同じように要素を全画面にでき、`OnFullScreenChange` が開始と終了をアプリに伝えます。macOS と iOS は要素を専用のウィンドウに表示します。Windows と Linux ではアプリのウィンドウが全画面になりますが、要素はビューの中だけを埋めるので、終了するまでビューをウィンドウ全体に広げてください。Android は全画面を拒否します（[#5707](https://github.com/nsgo-dev/nsgo/issues/5707)）。
 - **ダウンロード**：`OnDownload` はアプリのデータフォルダにファイルを保存します。なければダウンロードは取り消されます。
 - **音**：`Muted` はページを消音します。
 - **スマートフォン表示**：`Mobile` はデスクトップでページをスマートフォンのように表示します。

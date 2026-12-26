@@ -33,6 +33,28 @@ d.SetFillGradient(core.CanvasLinear(0, 0, float32(size.Width), 0,
 - `FillFromView` và `StrokeFromView` lấy màu từ chủ đề.
 - `Em` định kích thước canvas theo em của phông chữ, để nó co giãn cùng văn bản.
 
+### Bóng đổ và gradient mềm
+
+Bóng đổ hoặc gradient rộng và nhạt có thể lộ các bậc, vì màu của màn hình có 256 mức mỗi kênh. `SetDither(true)` che chúng bằng một mẫu cố định nhỏ hơn một mức:
+
+```go
+d.Save().SetDither(true).SetShadow(core.RGBA(0x1e1b4b, 0.1), 0, 20, 60).
+	SetFillColor(core.RGB(0xffffff)).FillRect(40, 40, 240, 140).Restore()
+```
+
+Mặc định là tắt. Phần được dither tùy nền tảng; phần còn lại được vẽ như khi không bật:
+
+| Nền tảng | Bóng đổ | Gradient | Tô bằng shader |
+| --- | --- | --- | --- |
+| Linux | Có | Có | Có |
+| Các nền tảng Apple | Có | Hệ thống đã làm sẵn | Có |
+| Windows | Không | Không | Có |
+| Web | Không | Tùy trình duyệt | Có |
+| Android, HarmonyOS, mini program | Không | Không | Không |
+
+- Màu đặc giữ nguyên chính xác. Một màu trong mờ mà gradient hoặc shader giữ không đổi có thể xen kẽ giữa hai mức gần nhất.
+- Trên các nền tảng Apple, bóng đổ chỉ được dither với phép ghép mặc định là source-over.
+
 ## Văn bản và ảnh
 
 - `FillTextBox` xuống dòng văn bản theo chiều rộng; `MeasureText` đo nó bằng phông chữ của ứng dụng.
@@ -166,4 +188,14 @@ d.ClearShader()
 
 ## Xuất hình vẽ
 
-`cx.RenderDrawing(d, size, scale, done)` biến hình vẽ thành `image.Image` mà không cần cửa sổ, sẵn sàng lưu PNG. `cx.Env().CanRenderDrawings()` cho biết nền tảng có hỗ trợ không.
+`cx.RenderDrawing(d, size, scale, done)` biến hình vẽ thành `image.Image` mà không cần cửa sổ, sẵn sàng lưu PNG. `cx.Env().CanRenderDrawings()` cho biết nền tảng có hỗ trợ không. Ghi hình vẽ bằng `cx.NewDrawing()`, hàm này đo văn bản bằng phông chữ của nền tảng như canvas, nên văn bản căn giữa và xuống dòng nằm đúng chỗ như trên màn hình.
+
+```go
+d := cx.NewDrawing()
+d.SetTextAlign(core.TextAlignCenter).FillText("Score 1200", 300, 50, core.Font{Size: 32})
+cx.RenderDrawing(d, core.Size{Width: 600, Height: 100}, 2, func(img image.Image, err error) {
+	if err == nil {
+		saveCard(img)
+	}
+})
+```

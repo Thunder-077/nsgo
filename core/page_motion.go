@@ -74,7 +74,7 @@ func pageMatches(n *node, visit func(*node)) {
 	}
 }
 
-func (t *Tree) beginPageMotion(stack, last, top, page *node, closing, shader bool) {
+func (t *Tree) beginPageMotion(stack, last, top, page *node, closing, shader, instant bool) {
 	if page.screen.gesturePopped {
 		return
 	}
@@ -86,6 +86,12 @@ func (t *Tree) beginPageMotion(stack, last, top, page *node, closing, shader boo
 	var done func()
 	if end := s.OnTransitionEnd; end != nil {
 		done = func() { end(ev) }
+	}
+	if instant {
+		if done != nil {
+			t.after(stack, done)
+		}
+		return
 	}
 	env := t.root.Env()
 	native := env.hostUntracked() == OSIOS && top.screen.native
@@ -264,7 +270,7 @@ func (t *Tree) endPageMotion(stack *node, m *pageMotion, notify bool) {
 // setUnder keeps page n shown under a push, without input, or lets it go.
 func (t *Tree) setUnder(n *node, under bool) {
 	n.screen.under = under
-	t.keysChanged = true
+	t.keysChanged, t.backPlaces = true, nil
 	if !n.deleted {
 		t.restyle(n)
 	}

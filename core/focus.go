@@ -2,6 +2,7 @@ package core
 
 import (
 	"math"
+	"slices"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
@@ -24,7 +25,7 @@ type focusStop struct {
 	rect Bounds
 }
 
-// MoveFocus moves keyboard focus across the active focus stops in cx's tree — the same enabled, visible text inputs, pressable views and Focusable views Tab reaches, scoped to the topmost modal when one shows and to the innermost enclosing FocusScope view when focus is inside one — in dir.
+// MoveFocus moves keyboard focus across the active focus stops in cx's tree — the same enabled, visible text inputs, pressable views and Focusable views Tab reaches, scoped to the topmost modal and what is above it when one shows and to the innermost enclosing FocusScope view when focus is inside one — in dir.
 //
 // Directional moves (Up, Down, Left, Right) pick the nearest stop in that direction by layout geometry; when no stop has been laid out yet they fall back to Tab order. When wrap is true and no stop lies further in dir, focus wraps in Tab order.
 //
@@ -38,8 +39,17 @@ func MoveFocus(cx *Scope, dir FocusDirection, wrap bool) bool {
 		return false
 	}
 	modalHost := t.activeModalHost()
-	host := enclosingFocusScope(t.effectiveFocus(), modalHost)
-	return t.moveFocusIn(host, dir, wrap)
+	above := t.overlaysAbove()
+	focused, bound := t.effectiveFocus(), modalHost
+	if slices.ContainsFunc(above, func(o *node) bool { return nodeVisibleInHost(focused, o) }) {
+		bound = t.view
+	}
+	host := enclosingFocusScope(focused, bound)
+	if nodeVisibleInHost(modalHost, host) {
+		// A scope around the modal confines nothing.
+		return t.moveFocusIn(modalHost, above, dir, wrap)
+	}
+	return t.moveFocusIn(host, nil, dir, wrap)
 }
 
 // MoveFocusWithin moves keyboard focus across the enabled, visible focus stops under ref in dir, wrapping within ref's stops when wrap is true. It returns false when ref is unmounted, hidden or covered by a modal, when focus movement is disallowed, or when focus did not move.
@@ -52,14 +62,14 @@ func MoveFocusWithin(cx *Scope, ref *Ref, dir FocusDirection, wrap bool) bool {
 		return false
 	}
 	modalHost := t.activeModalHost()
-	if !nodeVisibleInHost(ref.n, modalHost) {
+	if !nodeVisibleInHost(ref.n, modalHost) && !slices.ContainsFunc(t.overlaysAbove(), func(o *node) bool { return nodeVisibleInHost(ref.n, o) }) {
 		return false
 	}
-	return t.moveFocusIn(ref.n, dir, wrap)
+	return t.moveFocusIn(ref.n, nil, dir, wrap)
 }
 
-func (t *Tree) moveFocusIn(host *node, dir FocusDirection, wrap bool) bool {
-	stops := t.focusStopsFrom(host)
+func (t *Tree) moveFocusIn(host *node, above []*node, dir FocusDirection, wrap bool) bool {
+	stops := t.focusStopsFrom(host, above...)
 	if len(stops) == 0 {
 		return false
 	}
@@ -137,6 +147,56 @@ func ActivateFocused(cx *Scope) bool {
 	return true
 }
 
+// AdjustFocused steps the focused slider or spin button in dir as a press of the arrow key for dir does, when the view with the keyboard focus takes the adjusting keys (a RoleAdjustable or RoleSpinButton view, as for the keyboard) and dir runs along its axis: Left and Right for a horizontal one, Up and Down for a vertical one, by its AccessibilityOrientation, a spin button without one being vertical and any other view horizontal. It runs the key binding that arrow's press would, so the view steps as it does for the keyboard, mirrored in a right-to-left layout and along an inverted track.
+//
+// AdjustFocused is the core's part of package gamepad's focus navigation (gamepad.EnableFocusNavigation), which moves the focus (MoveFocus) when it reports false: dir runs across the focused view, or no binding of the arrow took the press.
+func AdjustFocused(cx *Scope, dir FocusDirection) bool {
+	if cx == nil {
+		return false
+	}
+	t := cx.tree()
+	if t == nil || !t.mayMoveFocus(cx.current()) {
+		return false
+	}
+	n := t.effectiveFocus()
+	if n == nil || n.deleted {
+		return false
+	}
+	p := n.labelProps()
+	use := driver.FocusKeyUse(n.kind, p.Role, n.takesPresses() || n.events().Pressable())
+	if use&driver.KeyUseAdjust == 0 {
+		return false
+	}
+	vertical := p.Orientation == AccessibilityVertical || p.Orientation == AccessibilityOrientationNone && p.Role == RoleSpinButton
+	var key string
+	switch dir {
+	case FocusDirLeft, FocusDirRight:
+		if vertical {
+			return false
+		}
+		key = "left"
+		if dir == FocusDirRight {
+			key = "right"
+		}
+	case FocusDirUp, FocusDirDown:
+		if !vertical {
+			return false
+		}
+		key = "up"
+		if dir == FocusDirDown {
+			key = "down"
+		}
+	default:
+		return false
+	}
+	id, _ := driver.FindKey(t.keymap(), []string{key}, use, false)
+	if id == 0 {
+		return false
+	}
+	t.inputModality(driver.ModalityKeyboard)
+	return t.pressKey(id)
+}
+
 // TriggerBack dispatches Back in cx's tree through the same chain Escape, Android's back button and tvOS's Menu button use (overlays, modals, Scope.OnBackPress handlers and navigation stacks). It is the core's part of package gamepad's focus navigation (gamepad.EnableFocusNavigation).
 func TriggerBack(cx *Scope) {
 	if cx == nil {
@@ -194,6 +254,21 @@ func (t *Tree) activeModalHost() *node {
 	return host
 }
 
+// overlaysAbove returns the overlays above the topmost modal shown, which the focus may go to as well: those above it in its host, then those above the modals around it.
+func (t *Tree) overlaysAbove() []*node {
+	var out []*node
+	for m := topModal(t.view); m != nil; m = topModal(m) {
+		var above []*node
+		for _, n := range m.hoist.host.hosted {
+			if aboveModal(n, m) {
+				above = append(above, n)
+			}
+		}
+		out = append(above, out...)
+	}
+	return out
+}
+
 func nodeHiddenForFocus(n *node) bool {
 	return n == nil || n.deleted || n.hidden || n.style.Display == DisplayNone || n.style.Visibility == VisibilityHidden ||
 		(n.hoist != nil && n.hoist.dismissed)
@@ -238,13 +313,13 @@ func enclosingFocusScope(focused, modalHost *node) *node {
 	return modalHost
 }
 
-// focusStops collects the active, visible, enabled focus stops in Tab order within the topmost modal (or root view) together with their surface-space bounding boxes.
+// focusStops collects the active, visible, enabled focus stops in Tab order within the topmost modal and what is above it (or the root view) together with their surface-space bounding boxes.
 func (t *Tree) focusStops() []focusStop {
-	return t.focusStopsFrom(t.activeModalHost())
+	return t.focusStopsFrom(t.activeModalHost(), t.overlaysAbove()...)
 }
 
-// focusStopsFrom collects the active, visible, enabled focus stops in Tab order within host together with their bounding boxes relative to host.
-func (t *Tree) focusStopsFrom(host *node) []focusStop {
+// focusStopsFrom collects the active, visible, enabled focus stops in Tab order within host, then within the overlays above it, together with their bounding boxes relative to host, which fills the window when overlays are given.
+func (t *Tree) focusStopsFrom(host *node, above ...*node) []focusStop {
 	if host == nil {
 		return nil
 	}
@@ -284,6 +359,9 @@ func (t *Tree) focusStopsFrom(host *node) []focusStop {
 		}
 	}
 	walk(host, Point{}, false)
+	for _, o := range above {
+		walk(o, Point{}, false)
+	}
 
 	// Reorder entries honoring TabAfter overlays, matching nsgotest's tabOrder.
 	ordered := orderFocusEntries(raw)
@@ -369,17 +447,15 @@ func isNodeFocusStop(n *node) bool {
 		return false
 	}
 	// Check ancestor disabled state as well as node's own props.
-	for p := n; p != nil; p = p.parent {
-		if p.labelProps().Disabled {
-			return false
-		}
+	if disabledInModal(n) {
+		return false
 	}
 	props := n.sentProps()
 	if props.Disabled || props.NoFocus {
 		return false
 	}
 	if n.kind == driver.KindInput {
-		return n.input == nil || (!n.input.config.Readonly && !n.input.config.Disabled)
+		return n.input == nil || !n.input.config.Disabled
 	}
 	return props.FocusStop(n.events())
 }

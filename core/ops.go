@@ -277,6 +277,7 @@ func (t *Tree) place(c, p, at *node) {
 		}
 	}
 	t.detach(c)
+	t.backPlaces = nil
 	i := -1
 	if at != nil {
 		i = slices.Index(p.children, at)
@@ -309,6 +310,7 @@ func (t *Tree) place(c, p, at *node) {
 // detach takes n out of its parent's children.
 func (t *Tree) detach(n *node) {
 	if p := n.parent; p != nil {
+		t.backPlaces = nil
 		if kids := p.children; len(kids) > 0 {
 			switch {
 			case kids[0] == n:
@@ -542,6 +544,7 @@ func (t *Tree) setScroll(n *node, v Scroll) {
 	sc := n.scroll
 	sc.config.Horizontal = v.Horizontal
 	sc.hideIndicator, sc.ownBar = v.HideIndicator, v.Bar
+	n.setFlexContent(v.FlexContent)
 	sc.config.HideIndicator = v.HideIndicator || sc.config.HideIndicator && sc.barHost != nil
 	t.refreshBar(n)
 	sc.effects = v.EdgeEffects
@@ -568,6 +571,18 @@ func (t *Tree) setScroll(n *node, v Scroll) {
 		centerContent: v.CenterContent})
 	sc.config.Refreshing = read(v.Refreshing)
 	t.restyled(n)
+}
+
+// setFlexContent sets scroll view n's FlexContent, which its children's default shrink follows, and reports whether it changed.
+func (n *node) setFlexContent(v bool) bool {
+	if n.scroll.flexContent == v {
+		return false
+	}
+	n.scroll.flexContent = v
+	for _, c := range n.children {
+		dropLayoutStyles(c)
+	}
+	return true
 }
 
 // setInput sets text field n's parts from v, reading its functions once:
@@ -651,18 +666,27 @@ func (t *Tree) setInput(n *node, v Input) {
 	if v.PlaceholderFunc != nil {
 		placeholder = v.PlaceholderFunc()
 	}
-	readonly, keyboardType := v.Readonly, v.KeyboardType
+	masked, readonly, keyboardType, returnKey, submit := v.Masked, v.Readonly, v.KeyboardType, v.ReturnKeyType, v.SubmitBehavior
+	if v.MaskedFunc != nil {
+		masked = v.MaskedFunc()
+	}
 	if v.ReadonlyFunc != nil {
 		readonly = v.ReadonlyFunc()
 	}
 	if v.KeyboardTypeFunc != nil {
 		keyboardType = v.KeyboardTypeFunc()
 	}
+	if v.ReturnKeyTypeFunc != nil {
+		returnKey = v.ReturnKeyTypeFunc()
+	}
+	if v.SubmitBehaviorFunc != nil {
+		submit = v.SubmitBehaviorFunc()
+	}
 	in.ownBar, in.hideIndicator, in.onScroll = v.Bar, v.HideIndicator, v.OnScroll
 	hideIndicator := v.Multiline && (v.HideIndicator || in.config.HideIndicator && in.barHost != nil)
-	in.config = driver.InputConfig{Placeholder: placeholder, Masked: v.Masked, Readonly: readonly,
+	in.config = driver.InputConfig{Placeholder: placeholder, Masked: masked, Readonly: readonly,
 		KeyboardType: keyboardType, Multiline: v.Multiline, MaxLength: max(v.MaxLength, 0),
-		SubmitBehavior: v.SubmitBehavior, ReturnKey: v.ReturnKeyType, AutoCapitalize: v.AutoCapitalize,
+		SubmitBehavior: submit, ReturnKey: returnKey, AutoCapitalize: v.AutoCapitalize,
 		NoAutoCorrect: v.NoAutoCorrect, AutoComplete: v.AutoComplete, KeyboardAppearance: v.IOS.KeyboardAppearance,
 		HideCaret: v.HideCaret, HideIndicator: hideIndicator, PasteBehavior: v.PasteBehavior, Disabled: read(v.Disabled),
 		ReportTextCommands: v.OnTextCommand != nil, ReportCaretDrag: v.OnCaretDrag != nil}
@@ -699,6 +723,10 @@ func (t *Tree) setImage(n *node, v Image) {
 	if v.SourceFunc != nil {
 		src = v.SourceFunc()
 	}
+	still := v.Still
+	if v.StillFunc != nil {
+		still = v.StillFunc()
+	}
 	if n.image == nil {
 		n.ownExtra().image = &imageNode{}
 	}
@@ -707,7 +735,7 @@ func (t *Tree) setImage(n *node, v Image) {
 		t.markLayout(n)
 	}
 	n.image.config = driver.ImageConfig{Source: src, Placeholder: cloneImageSource(v.Placeholder), ResizeMode: v.ResizeMode,
-		Sampling: v.Sampling, BlurRadius: v.BlurRadius, FadeDuration: v.FadeDuration, MaxPixels: v.MaxPixels, Still: v.Still, HitTestAlpha: alphaThreshold(v.HitTestAlpha)}
+		Sampling: v.Sampling, BlurRadius: v.BlurRadius, FadeDuration: v.FadeDuration, MaxPixels: v.MaxPixels, Still: still, HitTestAlpha: alphaThreshold(v.HitTestAlpha)}
 	t.restyled(n)
 }
 

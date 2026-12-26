@@ -17,7 +17,9 @@ import android.view.View;
  */
 final class Look {
     int background, borderColor, shadowColor;
-    float radius, border, opacity = 1, shadowRadius;
+    float radius, border, opacity = 1, shadowRadius, shadowDx, shadowDy;
+    /** The view's own elevation, by which Android casts its shadow and orders it among its siblings. */
+    float elevation;
     float translateX, translateY, scaleX = 1, scaleY = 1, rotation;
     /**
      * The style's own Scale, ScaleX and ScaleY, 0 when unset, which
@@ -39,6 +41,8 @@ final class Look {
     Outline outline;
     Shadow[] shadows = {};
     Box.Gradient[] gradients = {};
+    /** `maskImage`: draws the view (outer shadows, body, children and outline) masked by this gradient's alpha; null for none. */
+    Box.Gradient mask;
     /** `backgroundClip: "text"`: the background and gradients paint in a text's glyphs, not its box. */
     boolean clipText;
     /** Turns out of the plane, the depth they are seen from and where they act, from the center. */
@@ -88,6 +92,9 @@ final class Look {
         border = src.border;
         opacity = src.opacity;
         shadowRadius = src.shadowRadius;
+        shadowDx = src.shadowDx;
+        shadowDy = src.shadowDy;
+        elevation = src.elevation;
         translateX = src.translateX;
         translateY = src.translateY;
         scaleX = src.scaleX;
@@ -105,6 +112,7 @@ final class Look {
         outline = src.outline;
         shadows = src.shadows;
         gradients = src.gradients;
+        mask = src.mask;
         clipText = src.clipText;
         rotationX = src.rotationX;
         rotationY = src.rotationY;
@@ -141,8 +149,10 @@ final class Look {
                 return false;
             }
         }
+        if (!sameShadow(boxShadow(), o.boxShadow())) return false;
         if (shadows != o.shadows && (shadows.length != 0 || o.shadows.length != 0)) return false;
         if (gradients != o.gradients && (gradients.length != 0 || o.gradients.length != 0)) return false;
+        if (mask != o.mask && !sameGradient(mask, o.mask)) return false;
         if (clipText != o.clipText) return false;
         return clipPath == o.clipPath || java.util.Arrays.equals(clipPath, o.clipPath);
     }
@@ -152,39 +162,72 @@ final class Look {
         if (o == this) return true;
         if (o == null || blur != o.blur || blend != o.blend) return false;
         if (colorMatrix != o.colorMatrix && !java.util.Arrays.equals(colorMatrix, o.colorMatrix)) return false;
-        if (dropShadow != o.dropShadow) {
-            if (dropShadow == null || o.dropShadow == null
-                    || dropShadow.dx != o.dropShadow.dx || dropShadow.dy != o.dropShadow.dy
-                    || dropShadow.blur != o.dropShadow.blur || dropShadow.spread != o.dropShadow.spread
-                    || dropShadow.color != o.dropShadow.color || dropShadow.inset != o.dropShadow.inset) {
-                return false;
-            }
-        }
-        return true;
+        return sameShadow(dropShadow, o.dropShadow) && sameShadow(contentShadow(), o.contentShadow());
+    }
+
+    private static boolean sameShadow(Shadow a, Shadow b) {
+        return a == b || a != null && b != null && a.dx == b.dx && a.dy == b.dy && a.blur == b.blur
+                && a.spread == b.spread && a.color == b.color && a.inset == b.inset;
+    }
+
+    /** The shadow of shadowColor, null for none: of the box when the view has a fill, else of what it draws. */
+    private Shadow styleShadow(boolean box) {
+        if ((shadowColor >>> 24) == 0 || shadowRadius <= 0 && shadowDx == 0 && shadowDy == 0) return null;
+        if (box != ((background >>> 24) != 0 || gradients.length > 0)) return null;
+        Shadow s = new Shadow();
+        s.dx = shadowDx;
+        s.dy = shadowDy;
+        s.blur = 2 * Math.max(shadowRadius, 0);
+        s.color = shadowColor;
+        return s;
+    }
+
+    Shadow boxShadow() {
+        return styleShadow(true);
+    }
+
+    Shadow contentShadow() {
+        return styleShadow(false);
     }
 
     /**
      * The look t of the way from a to b for the properties in mask (all
      * when 0), and b's for the rest. Corner radius moves with the border.
+     * A look without a depth is seen from platformDepth.
      */
-    static Look mix(Look a, Look b, float t, int mask) {
+    static Look mix(Look a, Look b, float t, int mask, float platformDepth) {
         Look l = b.copy();
         if (has(mask, Protocol.TRANSITION_OPACITY)) l.opacity = Math.max(0, Math.min(1, mix(a.opacity, b.opacity, t)));
         if (has(mask, Protocol.TRANSITION_BACKGROUND)) l.background = mix(a.background, b.background, t);
         if (has(mask, Protocol.TRANSITION_BORDER)) {
             l.borderColor = mix(a.borderColor, b.borderColor, t);
-            l.border = Math.max(0, mix(a.border, b.border, t));
+            l.border = snapWidth(mix(a.border, b.border, t));
             l.radius = Math.max(0, mix(a.radius, b.radius, t));
             // A look with one border moves as one with it on every side.
             l.sides = a.sides || b.sides;
             for (int i = 0; i < 4; i++) {
-                l.borders[i] = Math.max(0, mix(a.side(i), b.side(i), t));
+                l.borders[i] = snapWidth(mix(a.side(i), b.side(i), t));
                 l.borderColors[i] = mix(a.sideColor(i), b.sideColor(i), t);
             }
+            // A look with one radius moves as one with it at every corner.
+            if (a.corners != null || b.corners != null) {
+                l.radius = 0;
+                l.corners = new float[4];
+                for (int i = 0; i < 4; i++) l.corners[i] = Math.max(0, mix(a.corner(i), b.corner(i), t));
+            }
+            if (a.outline != null || b.outline != null) l.outline = mix(a.outline, b.outline, t);
         }
         if (has(mask, Protocol.TRANSITION_SHADOW)) {
+            // Box shadows move layer by layer when the layers match.
+            if (a.shadows.length == b.shadows.length && b.shadows.length > 0) {
+                l.shadows = new Shadow[b.shadows.length];
+                for (int i = 0; i < l.shadows.length; i++) l.shadows[i] = mix(a.shadows[i], b.shadows[i], t);
+            }
             l.shadowColor = mix(a.shadowColor, b.shadowColor, t);
             l.shadowRadius = Math.max(0, mix(a.shadowRadius, b.shadowRadius, t));
+            l.shadowDx = mix(a.shadowDx, b.shadowDx, t);
+            l.shadowDy = mix(a.shadowDy, b.shadowDy, t);
+            l.elevation = Math.max(0, mix(a.elevation, b.elevation, t));
         }
         if (has(mask, Protocol.TRANSITION_TRANSFORM)) {
             l.translateX = mix(a.translateX, b.translateX, t);
@@ -192,6 +235,11 @@ final class Look {
             l.scaleX = mix(a.scaleX, b.scaleX, t);
             l.scaleY = mix(a.scaleY, b.scaleY, t);
             l.rotation = mix(a.rotation, b.rotation, t);
+            l.rotationX = mix(a.rotationX, b.rotationX, t);
+            l.rotationY = mix(a.rotationY, b.rotationY, t);
+            l.cameraDistance = mixDepth(a.cameraDistance, b.cameraDistance, t, platformDepth);
+            l.originX = mix(a.originX, b.originX, t);
+            l.originY = mix(a.originY, b.originY, t);
         }
         // Only a blur, or none, moves its radius; other filters change at once.
         if (has(mask, Protocol.TRANSITION_FILTER) && a.colorMatrix == null && b.colorMatrix == null
@@ -207,6 +255,42 @@ final class Look {
             l.clipPath = c;
         }
         return l;
+    }
+
+    /**
+     * The depth t of the way from a to b, 0 for none: by their reciprocals, how strongly they bend a view, as
+     * driver.MixStyles does, since depths near 0 on the way to or from none would throw the view out of shape.
+     */
+    private static float mixDepth(float a, float b, float t, float none) {
+        if (a == b || t == 0) return a;
+        if (t == 1) return b;
+        float bend = mix(1 / (a > 0 ? a : none), 1 / (b > 0 ? b : none), t);
+        return bend > 0 ? 1 / bend : 0;
+    }
+
+    /** The outline t of the way from a to b, either null for none, which grows from or shrinks to nothing in the other's style. */
+    private static Outline mix(Outline a, Outline b, float t) {
+        Outline none = new Outline(), o = new Outline();
+        o.style = (b != null ? b : a).style;
+        if (a == null) a = none;
+        if (b == null) b = none;
+        o.width = snapWidth(mix(a.width, b.width, t));
+        o.offset = mix(a.offset, b.offset, t);
+        o.color = mix(a.color, b.color, t);
+        return o.width > 0 ? o : null;
+    }
+
+    /** The box shadow t of the way from a to b, or b when only one of them is inset. */
+    private static Shadow mix(Shadow a, Shadow b, float t) {
+        if (a.inset != b.inset) return b;
+        Shadow s = new Shadow();
+        s.dx = mix(a.dx, b.dx, t);
+        s.dy = mix(a.dy, b.dy, t);
+        s.blur = Math.max(0, mix(a.blur, b.blur, t));
+        s.spread = mix(a.spread, b.spread, t);
+        s.color = mix(a.color, b.color, t);
+        s.inset = b.inset;
+        return s;
     }
 
     /**
@@ -238,13 +322,7 @@ final class Look {
         boolean away = backfaceHidden && Math.cos(Math.toRadians(rotationX)) * Math.cos(Math.toRadians(rotationY)) < 0;
         float alpha = away ? 0 : opacity;
         if (prev == null || alpha != bg.appliedAlpha()) view.setAlpha(alpha);
-        boolean shadowed = (shadowColor >>> 24) != 0 && shadowRadius > 0;
-        float elevation = shadowed ? shadowRadius : 0;
-        if (prev == null || elevation != bg.appliedElevation()) view.setElevation(elevation);
-        if (shadowed && (prev == null || !bg.appliedShadowed() || shadowColor != prev.shadowColor)) {
-            view.setOutlineAmbientShadowColor(shadowColor);
-            view.setOutlineSpotShadowColor(shadowColor);
-        }
+        if (prev == null || elevation != prev.elevation) view.setElevation(elevation);
         if (prev == null || translateX != prev.translateX) view.setTranslationX(translateX);
         if (prev == null || translateY != prev.translateY) view.setTranslationY(translateY);
         if (prev == null || scaleX != prev.scaleX) view.setScaleX(scaleX);
@@ -252,8 +330,10 @@ final class Look {
         if (prev == null || rotation != prev.rotation) view.setRotation(rotation);
         if (prev == null || rotationX != prev.rotationX) view.setRotationX(rotationX);
         if (prev == null || rotationY != prev.rotationY) view.setRotationY(rotationY);
-        if (cameraDistance > 0 && (prev == null || cameraDistance != prev.cameraDistance)) {
-            view.setCameraDistance(cameraDistance);
+        if (prev == null ? cameraDistance > 0 : cameraDistance != prev.cameraDistance) {
+            // Without a depth of its own again, the view goes back to the platform's.
+            float platform = bg.platformDepth(view);
+            view.setCameraDistance(cameraDistance > 0 ? cameraDistance : platform);
         }
         if (originX != 0 || originY != 0) {
             view.setPivotX(view.getWidth() / 2f + originX);
@@ -262,7 +342,7 @@ final class Look {
             view.resetPivot();
         }
         if (prev == null || !sameEffects(prev)) effects(view);
-        bg.recordApplied(this, alpha, elevation, shadowed);
+        bg.recordApplied(this, alpha);
     }
 
     /**
@@ -280,9 +360,16 @@ final class Look {
         }
         if (Build.VERSION.SDK_INT >= 31) {
             RenderEffect effect = null;
-            if (filter != null) effect = RenderEffect.createColorFilterEffect(filter);
-            if (blur > 0) {
-                RenderEffect b = RenderEffect.createBlurEffect(blur, blur, Shader.TileMode.DECAL);
+            // The first of the filters, as it is of what the view draws.
+            Shadow content = contentShadow();
+            if (content != null) effect = dropShadow(null, content);
+            if (filter != null) {
+                effect = effect == null ? RenderEffect.createColorFilterEffect(filter)
+                        : RenderEffect.createColorFilterEffect(filter, effect);
+            }
+            float radius = blurRadius(blur);
+            if (radius > 0) {
+                RenderEffect b = RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.DECAL);
                 effect = effect == null ? b : RenderEffect.createChainEffect(b, effect);
             }
             if (dropShadow != null && (dropShadow.color >>> 24) != 0) effect = dropShadow(effect, dropShadow);
@@ -307,12 +394,15 @@ final class Look {
         RenderEffect drawn = effect != null ? effect : RenderEffect.createOffsetEffect(0, 0);
         RenderEffect shadow = RenderEffect.createColorFilterEffect(
                 new PorterDuffColorFilter(s.color, PorterDuff.Mode.SRC_IN), drawn);
-        // A box shadow's blur is twice its sigma; RenderEffect's radius
-        // has a sigma of 0.577 radius + 0.5.
-        float radius = Math.max(0, (s.blur / 2 - 0.5f) / 0.57735f);
+        float radius = blurRadius(s.blur / 2);
         if (radius > 0) shadow = RenderEffect.createBlurEffect(radius, radius, shadow, Shader.TileMode.DECAL);
         shadow = RenderEffect.createOffsetEffect(s.dx, s.dy, shadow);
         return RenderEffect.createBlendModeEffect(shadow, drawn, BlendMode.SRC_OVER);
+    }
+
+    /** The radius Android's blurs, RenderEffect's and mask filters', take for a standard deviation of sigma, CSS's measure: theirs is 0.577 radius + 0.5. */
+    static float blurRadius(float sigma) {
+        return Math.max(0, (sigma - 0.5f) / 0.57735f);
     }
 
     /** Android's blend modes in driver.BlendMode's order, normal first. */
@@ -387,6 +477,11 @@ final class Look {
         return sides ? borders[i] : border;
     }
 
+    /** Corner i's radius, whether or not the corners differ. */
+    float corner(int i) {
+        return corners != null ? corners[i] : radius;
+    }
+
     int sideColor(int i) {
         return sides ? borderColors[i] : borderColor;
     }
@@ -425,6 +520,26 @@ final class Look {
         int g = (((top >>> 8) & 0xff) * a + ((under >>> 8) & 0xff) * (255 - a) + 127) / 255;
         int b = ((top & 0xff) * a + (under & 0xff) * (255 - a) + 127) / 255;
         return 0xff000000 | (r << 16) | (g << 8) | b;
+    }
+
+    /**
+     * A border or outline width snapped to whole device pixels, as browsers
+     * paint them (CSS Values 4, "snap as a border width"): 0 stays 0, under
+     * one pixel becomes one pixel, otherwise rounded down. The epsilon keeps
+     * n / density dp at n px despite float rounding.
+     */
+    static float snapWidth(float px) {
+        if (!(px > 0)) return 0;
+        return Math.max(1f, (float) Math.floor(px + 1e-3f));
+    }
+
+    private static boolean sameGradient(Box.Gradient a, Box.Gradient b) {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        return a.kind == b.kind && a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1
+                && a.cx == b.cx && a.cy == b.cy && a.rx == b.rx && a.ry == b.ry && a.angle == b.angle
+                && java.util.Arrays.equals(a.offsets, b.offsets)
+                && java.util.Arrays.equals(a.colors, b.colors);
     }
 
     static boolean has(int mask, int property) {

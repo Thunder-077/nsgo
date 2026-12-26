@@ -24,9 +24,11 @@ tvOS e miniprogramas não têm visualização web: `cx.Env().HasWebView()` é fa
 ### Permissões e limites
 
 - **Câmera e microfone**: defina `Media` como `core.WebCamera`, `core.WebMicrophone` ou ambos, e declare as permissões no `nsgo.yaml` ([permissões](permissions.md)). Na web só uma página de outro site pode capturar, não o HTML, que carrega sem origem.
+- **Bloqueio do ponteiro**: no macOS, Windows, Linux e na web, uma página pode bloquear o ponteiro após um clique, como em um navegador, para um jogo ou visualizador 3D, e Escape o libera. Builds para a Mac App Store (`nsgo build -channel store`) e iOS o recusam: o WebKit só o permite por uma API privada, que a App Review pode rejeitar. A visualização web do Android também o recusa.
 - **O que uma página pode carregar**: `Subresources` restringe scripts, imagens e requisições, como `&core.WebSubresources{Schemes: []string{"data"}}` para HTML que você não escreveu.
 - **Para onde uma página pode ir**: `AllowNavigation` restringe uma view a hosts como `[]string{"example.com", "*.example.com"}`: sua origem, `Ref.Load` e as páginas para as quais navega no nível superior. Em um escopo com `Access`, estreita os hosts que o escopo concede e nunca os amplia; uma lista vazia recusa qualquer página web. O HTML perde uma URL base que a lista deixa de fora, e onde `WebViewCapabilities().FilterNavigation` é false (a web), uma origem URL falha fechada com `core.ErrWebRestrictionUnsupported`, a menos que a lista seja `"*"`.
 - **Popups**: `OnOpenWindow` recebe pedidos de nova janela; abra a URL você mesmo ou ignore.
+- **Tela cheia**: uma página, ou um frame com `allow="fullscreen"`, pode exibir um elemento em tela cheia como em um navegador, e `OnFullScreenChange` avisa o app quando começa e termina. macOS e iOS mostram o elemento em uma janela própria. No Windows e no Linux a janela do app entra em tela cheia, mas o elemento preenche apenas a view, então faça a view preencher a janela até terminar. O Android recusa ([#5707](https://github.com/nsgo-dev/nsgo/issues/5707)).
 - **Downloads**: `OnDownload` salva arquivos na pasta de dados do app; sem ele, downloads são cancelados.
 - **Som**: `Muted` silencia a página.
 - **Layout de celular**: `Mobile` mostra uma página como um celular mostraria, em desktops.

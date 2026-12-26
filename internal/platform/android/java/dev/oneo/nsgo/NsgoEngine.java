@@ -622,7 +622,7 @@ public final class NsgoEngine {
                 bulkPriority.writeLock().unlock();
             }
         } else if (bulkReady && payload.length > Protocol.BULK_CHUNK &&
-                (kind == Protocol.FOLDER_REPLY || kind == Protocol.FETCHED)) {
+                (kind == Protocol.FOLDER_REPLY || kind == Protocol.FETCHED || kind == Protocol.IMAGE_DECODE_REPLY)) {
             synchronized (bulkTransfer) {
                 for (int offset = 0; offset < payload.length; ) {
                     int length = Math.min(Protocol.BULK_CHUNK, payload.length - offset);
@@ -1096,6 +1096,12 @@ public final class NsgoEngine {
                             out.writeByte(Protocol.ASSET_FAILED);
                             Protocol.writeString(out, noView);
                         });
+                        return;
+                    }
+                    if (ext == Protocol.EXT_GPU_FRAME) {
+                        // Go waits on the frame's done token; no view will run it.
+                        long token = Protocol.gpuDoneToken(Arrays.copyOfRange(payload, 1, payload.length));
+                        if (token != 0) writeUnroutedReply(Protocol.GPU_FRAME_DONE, out -> out.writeLong(token));
                         return;
                     }
                     if (!surfaceScoped) {

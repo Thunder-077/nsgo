@@ -49,7 +49,9 @@ type List struct {
 	// NumColumns lays that many rows side by side across the list, each
 	// line of rows as long as its longest.
 	NumColumns int
-	// Horizontal lays rows along the x axis.
+	// Horizontal lays rows along the x axis: from the right in a
+	// right-to-left layout, where the list opens at its right end. Offsets
+	// still count from the content's left, as Scroll's do.
 	Horizontal bool
 	// FitCross sizes a single-column list's intrinsic cross-axis extent
 	// from its mounted rows (growing monotonically while mounted so
@@ -291,12 +293,16 @@ type listNode struct {
 	st     listState
 	count  *Signal[int]
 	// guard is the computation that follows Count and Key and frees and binds cells for them: what runs in a cell waits for it.
-	guard *computation
-	keys  []any
+	guard    *computation
+	keys     []any
+	prevKeys []any
+	keptIn   map[any]int
+	keptBuf  []int32
 	// byIndex holds the cells bound to rows; free the others, hidden.
-	byIndex map[int]*listCell
-	free    []*listCell
-	cmds    []listCommand
+	byIndex     map[int]*listCell
+	nextByIndex map[int]*listCell
+	free        []*listCell
+	cmds        []listCommand
 	// keyScrolls holds the indices in cmds of queued keyboard document keys
 	// so a relative scroll key before updateList cancels them.
 	keyScrolls []int
@@ -541,17 +547,26 @@ func (t *Tree) mountList(cx *Scope, parent *node, l List) {
 }
 
 // spliceList moves the list's measurements and cells with the rows that stay as removed rows at at are replaced by inserted ones, the kept ones among them (listKept) included.
-func (t *Tree) spliceList(ln *listNode, at, removed, inserted int, kept map[int]int) {
-	ln.st.splice(at, removed, inserted, kept)
+func (t *Tree) spliceList(ln *listNode, at, removed, inserted int, kept keptIndex) {
+	ln.st.spliceKept(at, removed, inserted, kept)
 	cells := ln.byIndex
-	ln.byIndex = make(map[int]*listCell, len(cells))
+	next := ln.nextByIndex
+	if next == nil {
+		next = make(map[int]*listCell, len(cells))
+	} else {
+		clear(next)
+	}
+	ln.byIndex = next
 	for i, c := range cells {
-		to, stays := kept[i]
+		var to int
+		var stays bool
 		switch {
 		case i < at:
 			to, stays = i, true
 		case i >= at+removed:
 			to, stays = i-removed+inserted, true
+		default:
+			to, stays = kept.get(i)
 		}
 		if !stays {
 			ln.spare(c)
@@ -566,6 +581,8 @@ func (t *Tree) spliceList(ln *listNode, at, removed, inserted int, kept map[int]
 			c.key, c.hasKey = Untracked(ln.owner, func() any { return ln.spec.Key(to) }), true
 		}
 	}
+	clear(cells)
+	ln.nextByIndex = cells
 	ln.loadAt = -1
 }
 
@@ -755,6 +772,7 @@ func (t *Tree) updateList(v *node) bool {
 	ln.newCellNodes = 0
 	st := &ln.st
 	now := t.rt.clock.Now()
+	st.setMirrored(ln.spec.Horizontal && v.rtl)
 	var outer outerInput
 	if st.parent {
 		o, ok := t.outer(ln)
@@ -1076,7 +1094,7 @@ func (t *Tree) updateList(v *node) bool {
 		size := max(st.rowExtent(i), ln.main(c.node.frame.Size))
 		at := st.toContent(st.itemAt(i), size)
 		x, w := st.column(cross, st.columnOf(i))
-		if t.placeCell(ln, c.node, at, x, w) {
+		if t.placeCell(ln, c.node, at, size, x, w) {
 			changed = true
 		}
 		isSticky := sticky && slices.Contains(st.sticky, i)
@@ -1092,7 +1110,8 @@ func (t *Tree) updateList(v *node) bool {
 			continue
 		}
 		at := [...]Points{blocks.header, blocks.footer, blocks.body}[kind]
-		if t.placeCell(ln, c, st.toContent(at, ln.main(c.frame.Size)), x, w) {
+		size := ln.main(c.frame.Size)
+		if t.placeCell(ln, c, st.toContent(at, size), size, x, w) {
 			changed = true
 		}
 	}
@@ -1176,9 +1195,9 @@ func (t *Tree) heldRows(ln *listNode, count int) []int {
 	return held
 }
 
-// placeCell moves cell c to at along the list and x across it, w wide, and
+// placeCell moves cell c, size long, to at along the list and x across it, w wide, and
 // shows it; it reports whether that changed its layout.
-func (t *Tree) placeCell(ln *listNode, c *node, at, x, w Points) bool {
+func (t *Tree) placeCell(ln *listNode, c *node, at, size, x, w Points) bool {
 	s := c.ownBase()
 	type placed struct {
 		display          Display
@@ -1189,6 +1208,10 @@ func (t *Tree) placeCell(ln *listNode, c *node, at, x, w Points) bool {
 	s.Display = 0
 	s.Position = Absolute
 	if ln.spec.Horizontal {
+		if ln.view.rtl {
+			// Left is then the content's right end, where layout measures from.
+			at = ln.st.contentLen() - at - max(size, 0)
+		}
 		s.Left, s.Top, s.Height, s.Bottom, s.Right = Pt(at), Pt(x), Pt(w), Length{}, Length{}
 		s.Width = Length{}
 	} else {
@@ -1622,6 +1645,9 @@ func pinRange(n *node) (*node, stickyRange, bool) {
 	inset, endInset, viewport := n.style.Top, n.style.Bottom, sv.frame.Size.Height
 	if horizontal {
 		inset, endInset, viewport = n.style.Left, n.style.Right, sv.frame.Size.Width
+		if n.rtl {
+			inset, endInset = mirroredOr(inset, endInset, Length{}, n.style.PhysicalEdges.Inset)
+		}
 	}
 	at := inset.Resolve(viewport)
 	animatedInset := n.style.Animated != nil && n.style.Animated.StickyInset != nil
@@ -1667,9 +1693,40 @@ func (t *Tree) listCommand(ln *listNode, c listCommand) {
 	t.relayout(ln.view)
 }
 
+// A layout callback can correct an instant target queued before measurement.
+// Remove the old command, not just its point: the new target must run after
+// the corrected content frame. Relative and animated moves are barriers.
+func (t *Tree) replaceInstantScroll(n *node) {
+	drop := func(items *[]driver.MountItem) bool {
+		for i := len(*items) - 1; i >= 0; i-- {
+			it := &(*items)[i]
+			if it.ID != n.id {
+				continue
+			}
+			switch it.Kind {
+			case driver.ItemScrollBy, driver.ItemZoomTo, driver.ItemDelete, driver.ItemCreate:
+				return true
+			case driver.ItemScrollTo:
+				if !it.Animated {
+					*items = slices.Delete(*items, i, i+1)
+					n.scroll.CancelLast()
+				}
+				return true
+			}
+		}
+		return false
+	}
+	if !drop(&t.commands) && !t.lastShared {
+		drop(&t.items)
+	}
+}
+
 // scrollTo sends scroll view n to p, counting the scroll.
 func (t *Tree) scrollTo(n *node, p Point, animated bool) {
 	t.edgeReleased(n)
+	if !animated && n.list == nil && !n.scroll.Tracker.Settled() {
+		t.replaceInstantScroll(n)
+	}
 	n.scroll.Issue(true, animated, p)
 	t.cullScrolled(n)
 	if devtools.Available && t.devDrawn != nil {
@@ -1807,14 +1864,26 @@ type fenwick struct {
 }
 
 func newFenwick(vals []Points) fenwick {
-	f := fenwick{tree: make([]Points, len(vals)+1), vals: vals}
-	for i, v := range vals {
+	f := fenwick{vals: vals}
+	f.build()
+	return f
+}
+
+func (f *fenwick) build() {
+	n := len(f.vals)
+	need := n + 1
+	if cap(f.tree) >= need {
+		f.tree = f.tree[:need]
+		clear(f.tree)
+	} else {
+		f.tree = make([]Points, need)
+	}
+	for i, v := range f.vals {
 		f.tree[i+1] += v
-		if j := i + 1 + (i+1)&-(i+1); j <= len(vals) {
+		if j := i + 1 + (i+1)&-(i+1); j <= n {
 			f.tree[j] += f.tree[i+1]
 		}
 	}
-	return f
 }
 
 func (f *fenwick) at(i int) Points { return f.vals[i] }

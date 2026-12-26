@@ -55,6 +55,8 @@ type NumberInput struct {
 	LabelFunc func() string
 	TestID    string
 	Style     core.Style
+	// OnFocusIn and OnFocusOut are base.NumberInput's.
+	OnFocusIn, OnFocusOut func()
 }
 
 // step is the value's step.
@@ -104,7 +106,7 @@ func (n NumberInput) Render(cx *core.Scope) core.Node {
 		}
 	}
 	number := func(v float64) func() *float64 { return func() *float64 { return &v } }
-	in := base.NumberInput{Ref: n.Ref, LabelledBy: n.LabelledBy, Invalid: n.Invalid, Format: format, Parse: parse, OnCommit: true,
+	in := base.NumberInput{OnFocusIn: n.OnFocusIn, OnFocusOut: n.OnFocusOut, Ref: n.Ref, LabelledBy: n.LabelledBy, Invalid: n.Invalid, Format: format, Parse: parse, OnCommit: true,
 		Snap: !n.NoSnap, Precision: precision, Step: n.step, Disabled: n.Disabled, Label: n.Label, LabelFunc: n.LabelFunc, TestID: n.TestID,
 		ControlsRight: true, IncrementLabel: n.IncrementLabel, DecrementLabel: n.DecrementLabel,
 		Value: func() *float64 {
@@ -133,8 +135,8 @@ func (n NumberInput) look(cx *core.Scope, in base.NumberInput) base.NumberInput 
 	in.Style = core.Style{Direction: core.Row, AlignItems: core.AlignStretch, Height: core.Pt(fieldHeight(cx)), Width: core.Pt(160),
 		CornerRadius: RadiusControl, BorderWidth: 1, Overflow: core.Hidden, Transition: quick,
 		BorderColor: ColorFieldBorder, Background: ColorField,
-		Hover:    &core.Style{BorderColor: Mix(ColorFieldBorder, core.ColorText, 0.25)},
-		Focus:    &core.Style{BorderColor: core.ColorAccent},
+		Hover: &core.Style{BorderColor: Mix(ColorFieldBorder, core.ColorText, 0.25)},
+		Focus: &core.Style{BorderColor: core.ColorAccent}, AriaInvalid: invalidRim(),
 		Disabled: &core.Style{Opacity: core.Alpha(0.5), Background: ColorInset, BorderColor: core.ColorBorder}}.Merge(n.Style)
 	if n.Leading != nil || n.LeadingText != "" {
 		in.Scrub = n.handle(cx)

@@ -55,6 +55,8 @@ type Slider struct {
 	// "-high" in a range.
 	TestID string
 	Style  core.Style
+	// OnFocusIn and OnFocusOut are base.Slider's.
+	OnFocusIn, OnFocusOut func()
 }
 
 // bounds are the slider's range.
@@ -175,16 +177,16 @@ func (s Slider) Render(cx *core.Scope) core.Node {
 		knobW, knobH = sliderKnobH, sliderKnobW
 	}
 	rail.CornerRadius, rail.Background = sliderTrack/2, ColorLine
-	return base.Slider{Value: value, OnChange: change, Axis: s.Axis, Inverted: s.Inverted,
+	return base.Slider{OnFocusIn: s.OnFocusIn, OnFocusOut: s.OnFocusOut, Value: value, OnChange: change, Axis: s.Axis, Inverted: s.Inverted,
 		Min: func() float64 { lo, _ := s.bounds(); return lo }, Max: func() float64 { _, hi := s.bounds(); return hi }, Step: s.step, Disabled: s.Disabled,
 		ThumbRef: s.ThumbRef, StartThumbRef: s.StartThumbRef, LabelledBy: s.LabelledBy, Invalid: s.Invalid, Label: label, LabelFunc: labelFunc, StartLabel: startLabel, StartLabelFunc: startLabelFunc, ValueText: s.ValueText, TestID: s.TestID, ThumbTestID: thumb, StartThumbTestID: startThumb, Marks: []core.Node{marks},
 		Style:          box.Merge(core.Style{Disabled: Dimmed()}).Merge(s.Style),
 		StyleFunc:      sizeStyle,
 		TrackStyle:     track,
 		IndicatorStyle: rail,
-		RangeStyle:     core.Style{CornerRadius: sliderTrack / 2, Background: ColorAccentFill},
+		RangeStyle:     core.Style{CornerRadius: sliderTrack / 2, Background: ColorAccentFill, AriaInvalid: &core.Style{Background: core.ColorDanger}},
 		ThumbStyle: core.Style{Width: core.Pt(knobW), Height: core.Pt(knobH), CornerRadius: sliderKnobH / 2,
-			Background: ColorKnob, BorderWidth: 1, BorderColor: core.ColorBorder, FocusVisible: FocusRing(2),
+			Background: ColorKnob, BorderWidth: 1, BorderColor: core.ColorBorder, FocusVisible: FocusRing(2), AriaInvalid: invalidRim(),
 			Active:     &core.Style{Transform: core.Transform{Scale: 1.3, TranslateXPercent: -50, TranslateYPercent: -50}, Shadows: []core.BoxShadow{Shadow(0, 6, 14, -3, Black(0.18))}},
 			Transition: core.Transition{Duration: quick.Duration, Easing: core.EaseOut, Properties: core.TransitionTransform}},
 		ThumbStyleFunc: func() core.Style { return FinOf(cx).Knob().Style() }}

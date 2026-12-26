@@ -24,9 +24,11 @@ tvOS 和小程式沒有網頁檢視：那裡 `cx.Env().HasWebView()` 為 false�
 ### 權限與限制
 
 - **相機和麥克風**：把 `Media` 設為 `core.WebCamera`、`core.WebMicrophone` 或兩者，並在 `nsgo.yaml` 中宣告權限（[系統權限](permissions.md)）。在 Web 上只有其他網站的頁面能擷取，HTML 沒有來源，不能擷取。
+- **指標鎖定**：在 macOS、Windows、Linux 和 Web 上，頁面可以像在瀏覽器裡一樣在點擊後鎖定指標，供遊戲或 3D 檢視器使用，按 Escape 釋放。Mac App Store 建置（`nsgo build -channel store`）和 iOS 會拒絕：WebKit 只能透過私有 API 允許，App 審查可能不通過。Android 的網頁檢視也會拒絕。
 - **頁面能載入什麼**：`Subresources` 限制指令碼、圖片和請求，比如對不是你寫的 HTML 用 `&core.WebSubresources{Schemes: []string{"data"}}`。
 - **頁面能去哪裡**：`AllowNavigation` 把一個視圖限制在 `[]string{"example.com", "*.example.com"}` 這樣的主機上：它的來源、`Ref.Load` 以及頂層導覽到的頁面。在有 `Access` 的作用域中，它收窄作用域授予的主機，從不放寬；空清單拒絕所有網頁。清單未包含的基礎 URL 會從 HTML 中去掉；在 `WebViewCapabilities().FilterNavigation` 為 false 的目標（Web）上，除非清單是 `"*"`，URL 來源會以 `core.ErrWebRestrictionUnsupported` 失敗關閉。
 - **彈窗**：`OnOpenWindow` 接收新視窗請求，由你開啟 URL 或忽略。
+- **全螢幕**：頁面和帶有 `allow="fullscreen"` 的框架可以像在瀏覽器中一樣讓元素全螢幕顯示，`OnFullScreenChange` 會告知應用程式何時進入與離開。macOS 和 iOS 以獨立的視窗顯示該元素。Windows 和 Linux 上應用程式的視窗會進入全螢幕，但元素只填滿檢視，因此在它離開之前要讓檢視填滿視窗。Android 會拒絕全螢幕（[#5707](https://github.com/nsgo-dev/nsgo/issues/5707)）。
 - **下載**：`OnDownload` 把檔案儲存到應用程式的資料目錄；沒有它時下載會被取消。
 - **聲音**：`Muted` 讓頁面靜音。
 - **手機版面配置**：`Mobile` 在桌面上以手機的方式顯示頁面。

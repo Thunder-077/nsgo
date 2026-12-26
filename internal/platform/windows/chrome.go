@@ -4,7 +4,6 @@ package windows
 
 import (
 	"runtime"
-	"slices"
 	"unicode"
 	"unsafe"
 
@@ -191,8 +190,10 @@ type chrome struct {
 
 	fullScreen        bool
 	fullScreenMonitor uintptr
-	savedStyle        uintptr
-	savedPlace        windowPlacement
+	// fullScreenStale is set when the displays changed under a minimized full screen window, which covers its own again once restored.
+	fullScreenStale bool
+	savedStyle      uintptr
+	savedPlace      windowPlacement
 
 	menu    []driver.MenuEntry // nil: no menu bar, Windows' default
 	bar     uintptr
@@ -660,9 +661,7 @@ func (w *window) setFullScreen(on bool, displayID string) {
 		if monitor == 0 || c.fullScreen && (displayID == "" || c.fullScreenMonitor == monitor) {
 			return
 		}
-		var mi monitorInfo
-		mi.Size = uint32(unsafe.Sizeof(mi))
-		if r, _, _ := getMonitorInfoW.Call(monitor, uintptr(unsafe.Pointer(&mi))); r == 0 {
+		if _, ok := monitorBounds(monitor); !ok {
 			return
 		}
 		w.cancelPanelFrame()
@@ -677,16 +676,13 @@ func (w *window) setFullScreen(on bool, displayID string) {
 			w.showMenuBar()
 			setWindowLongPtrW.Call(w.hwnd, gwlStyle, c.savedStyle&^wsOverlappedWindow|wsPopup)
 		}
-		c.fullScreenMonitor = monitor
-		m := mi.Monitor
-		setWindowPos.Call(w.hwnd, 0, uintptr(m.Left), uintptr(m.Top), uintptr(m.Right-m.Left), uintptr(m.Bottom-m.Top),
-			swpNoOwnerZOrder|swpFrameChanged)
+		w.coverMonitor(monitor)
 	} else {
 		if !c.fullScreen {
 			return
 		}
 		w.cancelPanelFrame()
-		c.fullScreen, c.fullScreenMonitor = false, 0
+		c.fullScreen, c.fullScreenMonitor, c.fullScreenStale = false, 0, false
 		setWindowLongPtrW.Call(w.hwnd, gwlStyle, c.savedStyle)
 		w.showMenuBar()
 		setWindowPlacement.Call(w.hwnd, uintptr(unsafe.Pointer(&c.savedPlace)))
@@ -695,6 +691,46 @@ func (w *window) setFullScreen(on bool, displayID string) {
 	}
 	if w.engine != nil {
 		w.chromeChanged()
+	}
+}
+
+// monitorBounds returns a monitor's rectangle in the virtual desktop's pixels.
+func monitorBounds(monitor uintptr) (rect, bool) {
+	var mi monitorInfo
+	mi.Size = uint32(unsafe.Sizeof(mi))
+	r, _, _ := getMonitorInfoW.Call(monitor, uintptr(unsafe.Pointer(&mi)))
+	return mi.Monitor, r != 0
+}
+
+// coverMonitor has a full screen window cover monitor, whatever size Windows suggests as the move changes its DPI (wmDPIChanged).
+func (w *window) coverMonitor(monitor uintptr) {
+	m, ok := monitorBounds(monitor)
+	if !ok {
+		return
+	}
+	w.chrome.fullScreenMonitor = monitor
+	placing := w.placing
+	w.placing = true
+	setWindowPos.Call(w.hwnd, 0, uintptr(m.Left), uintptr(m.Top), uintptr(m.Right-m.Left), uintptr(m.Bottom-m.Top),
+		swpNoOwnerZOrder|swpFrameChanged)
+	w.placing = placing
+}
+
+// displayChanged has a full screen window cover the monitor it is on again, whose resolution, scale or place changed, or which it was moved to.
+func (w *window) displayChanged() {
+	c := &w.chrome
+	if !c.fullScreen {
+		return
+	}
+	if c.fullScreenStale = isIconicWindow(w.hwnd); c.fullScreenStale {
+		return
+	}
+	monitor, _, _ := monitorFromWindow.Call(w.hwnd, monitorDefaultNear)
+	if m, ok := monitorBounds(monitor); ok {
+		var at rect
+		if getWindowRect.Call(w.hwnd, uintptr(unsafe.Pointer(&at))); at != m || monitor != c.fullScreenMonitor {
+			w.coverMonitor(monitor)
+		}
 	}
 }
 
@@ -951,6 +987,7 @@ func (w *window) captionMouse(message uint32, lParam uintptr) bool {
 			return false
 		}
 		w.hideMenuBar()
+		w.pressOutside(int32(x), int32(y))
 		c.pressed = code
 		w.setHover(code)
 		setCapture.Call(w.hwnd)
@@ -1128,6 +1165,9 @@ func (p *painter) drawCaptionButtons(width int32) {
 // window, as core.Tree.WindowDragAt decides: the nearest view around it
 // that sets WindowDrag, unless a view nearer than it takes presses.
 func (w *window) windowDragAt(p driver.Point) bool {
+	if w.kind == driver.SurfacePanel && !w.floating {
+		return false
+	}
 	root := w.view(w.root)
 	if root == nil {
 		return false
@@ -1139,23 +1179,11 @@ func (w *window) windowDragAt(p driver.Point) bool {
 		case driver.WindowDragOff:
 			return false
 		}
-		if takesPointer(v) {
+		if driver.TakesPress(v.kind, v.events, v.viewProps()) {
 			return false
 		}
 	}
 	return false
-}
-
-// takesPointer reports whether presses on v are the app's.
-func takesPointer(v *view) bool {
-	if v.kind == driver.KindInput || v.kind == driver.KindScroll {
-		return true
-	}
-	if slices.ContainsFunc([]driver.EventKind{driver.EventPress, driver.EventPressDown, driver.EventLongPress,
-		driver.EventPan, driver.EventPinch, driver.EventRotation, driver.EventContextMenu}, v.events.Has) {
-		return true
-	}
-	return v.dragsFiles()
 }
 
 // setMenu replaces the application menu; nil is Windows' default, none.

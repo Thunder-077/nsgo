@@ -365,6 +365,9 @@ func (v *view) setEditor(multiline bool) {
 		tv.Send(sel("setTextContainerInset:"), edgeInsets{})
 		tv.Send(sel("textContainer")).Send(sel("setLineFragmentPadding:"), 0.0)
 		tv.Send(selSetDeleg, v.native)
+		if d := textDropDelegate(); d != 0 && objc.Send[bool](tv, sel("respondsToSelector:"), sel("setTextDropDelegate:")) {
+			tv.Send(sel("setTextDropDelegate:"), d)
+		}
 		label := objc.ID(apple.Class("UILabel")).Send(selNew)
 		label.Send(sel("setNumberOfLines:"), 0)
 		label.Send(selSetHidden, true)
@@ -375,6 +378,9 @@ func (v *view) setEditor(multiline bool) {
 	} else {
 		f := objc.ID(classField).Send(selNew)
 		f.Send(selSetDeleg, v.native)
+		if d := textDropDelegate(); d != 0 && objc.Send[bool](f, sel("respondsToSelector:"), sel("setTextDropDelegate:")) {
+			f.Send(sel("setTextDropDelegate:"), d)
+		}
 		const editingChanged = 1 << 17
 		f.Send(sel("addTarget:action:forControlEvents:"), v.native, selChanged, uint(editingChanged))
 		in.field = f
@@ -461,10 +467,9 @@ func (in *input) selectRange(r driver.TextRange) {
 	f.Send(sel("setSelectedTextRange:"), f.Send(sel("textRangeFromPosition:toPosition:"), from, to))
 }
 
-// replaceText sets the text without reporting it, keeping the caret where it was, at the end if it was there. A focused editor replaces only what changed, through UITextInput, and tells the keyboard (programmatic).
+// replaceText sets the text without reporting it, keeping the caret where driver.CaretAfter puts it. A focused editor replaces only what changed, through UITextInput, and tells the keyboard (programmatic).
 func (in *input) replaceText(text string) {
 	current := in.text()
-	old := driver.UTF16Len(current)
 	caret, ok := in.selection()
 	in.applying = true
 	if in.focused {
@@ -473,11 +478,7 @@ func (in *input) replaceText(text string) {
 				in.field.Send(selSetText, apple.NSString(text))
 			}
 			if ok {
-				n := driver.UTF16Len(text)
-				at := min(caret.End, n)
-				if caret.End >= old {
-					at = n
-				}
+				at := driver.CaretAfter(current, caret.End, text)
 				in.selectRange(driver.TextRange{Start: at, End: at})
 			}
 		})
@@ -1060,6 +1061,10 @@ func (v *view) configure(c *driver.InputConfig) {
 		correction = 1
 	}
 	f.Send(sel("setAutocorrectionType:"), correction)
+	// Smart quotes and dashes, and the spaces around a word cut or pasted, change text whatever the autocorrection. Their types number default and no as its do.
+	f.Send(sel("setSmartQuotesType:"), correction)
+	f.Send(sel("setSmartDashesType:"), correction)
+	f.Send(sel("setSmartInsertDeleteType:"), correction)
 	f.Send(sel("setSpellCheckingType:"), inputSpellCheckingType(*c))
 	f.Send(sel("setKeyboardAppearance:"), int(c.KeyboardAppearance))
 	var contentType objc.ID

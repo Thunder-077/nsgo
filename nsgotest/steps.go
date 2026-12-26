@@ -27,13 +27,12 @@ func pointerPressable(v *View) bool {
 	return pressable(v) || v.Events.Has(driver.EventPressUp) || v.Events.Has(driver.EventLongPress) || v.Events.Has(driver.EventTouch)
 }
 
-// focusable reports whether v is a keyboard focus stop. It follows the stops moveFocus uses on desktops and the web: editable fields, pressable views and views explicitly marked Focusable, except for read-only, disabled or NoFocus views.
+// focusable reports whether v is a keyboard focus stop. It follows the stops moveFocus uses on desktops and the web: fields, read-only ones included, pressable views and views explicitly marked Focusable, except for disabled or NoFocus views and those in a disabled view.
 func focusable(v *View) bool {
 	if v.disabled(nil) || v.Props.NoFocus {
 		return false
 	}
-	return v.Kind == KindInput && !v.Input.Readonly ||
-		v.Kind != KindInput && v.Props.FocusStop(v.Events)
+	return v.Kind == KindInput || v.Props.FocusStop(v.Events)
 }
 
 // systemSwitch returns the system switch (core.SystemSwitch) selector matches headless, where it shows with no size as the platform sizes it, or nil.
@@ -92,36 +91,40 @@ func (a *App) pressTarget(selector string) (v *View, at driver.Point, index int)
 	// does.
 	_, at = match.center()
 	if a.target != nil {
-		at = a.target.reveal(match)
+		if v == match {
+			at = a.target.revealNamed(match, selector)
+		} else {
+			at = a.target.reveal(match)
+		}
 	}
 	if v == match && v.Kind == KindText && len(v.Spans) > 0 {
-		index = a.charsAt(selector, v)
+		index, _ = a.charsAt(selector, v)
 	}
 	return v, at, index
 }
 
 // charsAt returns the byte offset in text view v of the characters the
-// last part of selector names, or 0.
-func (a *App) charsAt(selector string, v *View) int {
+// last part of selector names, or 0 and false when it names none.
+func (a *App) charsAt(selector string, v *View) (int, bool) {
 	sel, err := parseSelector(selector)
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	p := sel.parts[len(sel.parts)-1]
 	switch {
 	case p.kind != "text" && p.kind != "":
 	case !p.text.matches(v.Text) && v.spanAt(p.text) >= 0:
-		return v.spanAt(p.text)
+		return v.spanAt(p.text), true
 	case p.text.re != nil:
 		if loc := p.text.re.FindStringIndex(v.Text); loc != nil {
-			return loc[0]
+			return loc[0], true
 		}
 	default:
 		if i := strings.Index(v.Text, strings.TrimSpace(p.text.want)); i >= 0 {
-			return i
+			return i, true
 		}
 	}
-	return 0
+	return 0, false
 }
 
 // Press presses the field, pressable or touch-listening view selector names or is inside, as
@@ -183,7 +186,11 @@ func (a *App) PressAtWith(selector string, at driver.Point, mods driver.Modifier
 	if v == nil {
 		a.failWithDumpf("nsgotest: nothing pressable at %v in %q", at, selector)
 	}
-	a.pressAt(v, page, 0, mods)
+	index := 0
+	if v.Kind == KindText && len(v.Spans) > 0 {
+		index = v.textIndexAt(page)
+	}
+	a.pressAt(v, page, index, mods)
 	a.done()
 }
 
@@ -276,7 +283,7 @@ func (a *App) pressAt(v *View, at driver.Point, index int, mods driver.Modifiers
 // pressEvent is a press on v at the surface point at, one click with no
 // modifiers.
 func (a *App) pressEvent(v *View, at driver.Point) driver.Event {
-	return driver.Event{ID: v.ID, Point: v.localPoint(at), Page: at, Count: 1}
+	return driver.Event{ID: v.ID, Point: v.localPoint(at), Page: at, Count: 1, Pointer: a.defaultPanPointer()}
 }
 
 // clickInterval is how soon a press follows the last one to count up,
@@ -395,6 +402,14 @@ func (a *App) viewAt(p driver.Point, ok func(*View) bool) *View {
 		}
 		self, children := driver.ReachView(v.Frame.Size, &props, driver.Bounds{}, !s.Clip && v.Kind != KindScroll, clip, local)
 		if children {
+			// The system header lies over the screen's content.
+			for _, id := range v.headerViews() {
+				if r := a.views[id]; r != nil && r.barPlace != nil && r.barPlace.shown {
+					if hit := visit(r, p); hit != nil {
+						return hit
+					}
+				}
+			}
 			inner := v.intoContent(local)
 			for _, v0 := range slices.Backward(v.Children) {
 				if hit := visit(v0, inner); hit != nil {
@@ -434,7 +449,7 @@ func (a *App) half(selector string, kind driver.EventKind) {
 				return false
 			}
 			if kind == driver.EventContextMenu && v == m && v.Kind == KindText && len(v.Spans) > 0 {
-				i := a.charsAt(selector, v)
+				i, _ := a.charsAt(selector, v)
 				if !driver.ContextMenuAt(v.Spans, i) {
 					return false
 				}
@@ -486,10 +501,14 @@ func (a *App) LongPress(selector string) {
 	_, at := v.center()
 	index := 0
 	if v == match && v.Kind == KindText && len(v.Spans) > 0 {
-		index = a.charsAt(selector, v)
+		index, _ = a.charsAt(selector, v)
 	}
 	if a.target != nil {
-		at = a.target.reveal(v)
+		if v == match {
+			at = a.target.revealNamed(v, selector)
+		} else {
+			at = a.target.reveal(v)
+		}
 	}
 	hold := v.Props.DelayLongPress
 	if hold <= 0 {
@@ -574,11 +593,17 @@ func (a *App) RightClick(selector string) {
 	a.t.Helper()
 	if a.target != nil {
 		a.step("rightClick(%s)", selector)
+		var match *View
 		v := a.pick(selector, "view hearing it", func(m *View) (*View, bool) {
+			match = m
 			t := m.upTo(func(v *View) bool { return v.Events.Has(driver.EventContextMenu) })
 			return t, t != nil
 		})
-		a.target.rightClick(a.target.reveal(v))
+		at := a.target.reveal(v)
+		if v == match {
+			at = a.target.revealNamed(v, selector)
+		}
+		a.target.rightClick(at)
 		a.done()
 		return
 	}
@@ -1368,7 +1393,9 @@ func (a *App) press(key, code string) {
 		for _, v := range a.views {
 			if v.Focused && v.Kind == KindInput && !v.Input.Disabled && v.Events.Has(driver.EventContextMenu) {
 				local := driver.Point{Y: v.Frame.Size.Height}
-				a.send(v, driver.Event{Kind: driver.EventContextMenu, Point: local, Page: v.pagePoint(local),
+				page := v.pagePoint(local)
+				a.pressOutside(v, page)
+				a.send(v, driver.Event{Kind: driver.EventContextMenu, Point: local, Page: page,
 					Modifiers: a.keyModifiers(keyMods), Count: uint32(a.inputEdits(v))})
 				return
 			}
@@ -1596,7 +1623,7 @@ func (a *App) editField(v *View, role driver.MenuRole) {
 		if a.Clipboard == "" {
 			return
 		}
-		a.send(v, driver.Event{Kind: driver.EventPaste, Data: &driver.PasteEvent{Text: a.Clipboard}})
+		a.send(v, driver.Event{Kind: driver.EventPaste, Data: &driver.PasteEvent{Text: a.Clipboard, HTML: a.clipboardHTML()}})
 		if v.Input.PasteBehavior != driver.PasteInsert {
 			return
 		}
@@ -1852,7 +1879,7 @@ func (a *App) tabs() bool {
 // moveFocus moves the keyboard focus to the next Tab stop, or the
 // previous one, around: editable fields and the pressable views not
 // NoFocus, disabled or out of sight and the Focusable ones, in tree
-// order within the topmost modal (when one shows) and within the
+// order within the topmost modal and what is above it (when one shows) and within the
 // innermost enclosing FocusScope when focus is inside one.
 func (a *App) moveFocus(back bool) {
 	shown := a.shown()
@@ -1865,7 +1892,7 @@ func (a *App) moveFocus(back bool) {
 	if modal != nil {
 		filtered := make([]*View, 0, len(shown))
 		for _, v := range shown {
-			if v.within(modal) || v.upTo(func(u *View) bool { return u.Props.Topmost }) != nil {
+			if v.within(modal) || v.above(modal) {
 				filtered = append(filtered, v)
 			}
 		}
@@ -1880,12 +1907,10 @@ func (a *App) moveFocus(back bool) {
 	}
 	if cur != nil {
 		var scope *View
-		for p := cur; p != nil; p = p.Parent {
+		// One around the modal confines nothing.
+		for p := cur; p != nil && (modal == nil || p == modal || !modal.within(p)); p = p.Parent {
 			if p.Props.FocusScope {
 				scope = p
-				break
-			}
-			if p == modal || p.Props.Topmost {
 				break
 			}
 		}

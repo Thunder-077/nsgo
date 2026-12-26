@@ -13,7 +13,19 @@ const (
 	rowMinimum  = 16
 	gripLength  = 18
 	gripBreadth = 6
+	// gripSlop is how far a press of a grip or the block handle moves, in points, before it drags; a finger's moves sweepSlop.
+	gripSlop = 4.0
 )
+
+// gripMoved reports whether a press went far enough to drag what it holds:
+// claiming it cancels the press, which a little movement leaves.
+func gripMoved(e core.ResponderEvent) bool {
+	slop := gripSlop
+	if e.Pointer == core.PointerTouch {
+		slop = sweepSlop
+	}
+	return !nearPoint(e.Gesture.Origin, e.PagePosition, slop)
+}
 
 // tableDragState is a drag of a table's handle: the size a column or row is
 // resized to, or where a moved one lands.
@@ -45,8 +57,9 @@ func stretchedColumn(o TableOptions, widths []float64, i int) bool {
 }
 
 // gridTracks are the table's columns: as wide as the cells say, at least the
-// least a cell takes, else a share; a resize in progress is previewed.
-func (v *rv) gridTracks(b *block) (core.GridTracks, core.GridTracks, bool) {
+// least a cell takes, else a share; a resize in progress is previewed. least
+// is the columns' width where none has room to grow.
+func (v *rv) gridTracks(b *block) (_, _ core.GridTracks, least float64, fixed bool) {
 	n := b.node.Get()
 	drag := v.tableDrag.Get()
 	widths := ColumnWidths(n)
@@ -55,8 +68,9 @@ func (v *rv) gridTracks(b *block) (core.GridTracks, core.GridTracks, bool) {
 		widths[drag.index] = drag.size
 	}
 	cols := make([]string, len(widths))
-	fixed := true
+	fixed = true
 	for i, w := range widths {
+		least += max(w, o.CellMinWidth)
 		switch {
 		case w > 0 && stretchedColumn(o, widths, i):
 			cols[i] = fmt.Sprintf("minmax(%gpx, 1fr)", max(w, o.CellMinWidth))
@@ -79,7 +93,7 @@ func (v *rv) gridTracks(b *block) (core.GridTracks, core.GridTracks, bool) {
 			rows[i] = fmt.Sprintf("minmax(%gpx, auto)", h)
 		}
 	}
-	return core.GridTracks(strings.Join(cols, " ")), core.GridTracks(strings.Join(rows, " ")), fixed
+	return core.GridTracks(strings.Join(cols, " ")), core.GridTracks(strings.Join(rows, " ")), least, fixed
 }
 
 func (v *rv) tableView(b *block, look func() core.Style, class func() string) core.Node {
@@ -89,12 +103,21 @@ func (v *rv) tableView(b *block, look func() core.Style, class func() string) co
 	return core.View{Ref: b.ref, ClassFunc: class,
 		OnLayout: func(core.Bounds) { v.geo.Update(func(i int) int { return i + 1 }) },
 		StyleFunc: func() core.Style {
-			cols, rows, fixed := v.gridTracks(b)
+			cols, rows, least, fixed := v.gridTracks(b)
 			st := core.Style{Display: core.DisplayGrid, GridTemplateColumns: cols, GridTemplateRows: rows}
 			if fixed {
 				st.AlignSelf = core.AlignStart
 			}
-			return st.Merge(look())
+			st = st.Merge(look())
+			// Its borders go around columns wider than the editor too.
+			if st.MinWidth == (core.Length{}) {
+				edges := st.Borders.Left + st.Borders.Right
+				if st.Borders == (core.Edges{}) {
+					edges = 2 * st.BorderWidth
+				}
+				st.MinWidth = core.Pt(core.Points(least) + edges + st.Padding.Left + st.Padding.Right)
+			}
+			return st
 		},
 		Children: []core.Node{cells}}
 }
@@ -382,9 +405,9 @@ func (v *rv) grip(b *block, geometry *core.Memo[tableGeometry], col bool, i func
 			return st.Merge(v.looks.Get().TableGrip)
 		}}
 	if desktop {
-		grip.Responder = &core.Responder{Claims: []core.TouchClaim{{OnMove: true}}, Keep: true,
+		grip.Responder = &core.Responder{Claims: []core.TouchClaim{{OnMove: true, Ask: gripMoved}}, Keep: true,
 			OnGrant: func(e core.ResponderEvent) {
-				origin = e.PagePosition
+				origin = e.Gesture.Origin
 				g := geometry.GetUntracked()
 				if col {
 					pressAt = (g.colStart[i()] + g.cols[i()]) / 2

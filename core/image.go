@@ -34,6 +34,8 @@ const (
 	CompressedBC1RGBAUnormSRGB   = driver.CompressedBC1RGBAUnormSRGB
 	CompressedBC3RGBAUnorm       = driver.CompressedBC3RGBAUnorm
 	CompressedBC3RGBAUnormSRGB   = driver.CompressedBC3RGBAUnormSRGB
+	CompressedBC6HRGBUfloat      = driver.CompressedBC6HRGBUfloat
+	CompressedBC6HRGBFloat       = driver.CompressedBC6HRGBFloat
 	CompressedBC7RGBAUnorm       = driver.CompressedBC7RGBAUnorm
 	CompressedBC7RGBAUnormSRGB   = driver.CompressedBC7RGBAUnormSRGB
 	CompressedETC2RGB8Unorm      = driver.CompressedETC2RGB8Unorm
@@ -137,6 +139,14 @@ func (t *Tree) mountImage(cx *Scope, parent *node, v Image) {
 					t.markLayout(n)
 				}
 				n.image.config.Source = src
+				t.mark(n)
+			}
+		})
+	}
+	if v.StillFunc != nil {
+		cx.renderEffect(func() {
+			if still := v.StillFunc(); still != n.image.config.Still {
+				n.image.config.Still = still
 				t.mark(n)
 			}
 		})

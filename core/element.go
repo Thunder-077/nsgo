@@ -94,7 +94,13 @@ type View struct {
 	// makes the view take part in the touch responder.
 	OnTouch        func(TouchEvent)
 	OnTouchCapture func(TouchEvent)
-	Responder      *Responder
+	// TouchPassive says OnTouch and OnTouchCapture only watch the fingers,
+	// as the DOM's passive listeners do: on the web a finger's drag on the
+	// view then scrolls what is around it and ends in TouchCancel, as it
+	// does everywhere else, instead of being the view's. A view with a
+	// Responder takes its drags either way.
+	TouchPassive bool
+	Responder    *Responder
 	// NoFocus keeps a view that takes presses out of the keyboard focus's Tab stops on desktops and the web: a backdrop that closes a popover, rows a list moves through with the arrow keys.
 	NoFocus bool
 	// NoScrollAnchor opts a view (and its subtree) out of being chosen as
@@ -187,8 +193,15 @@ type View struct {
 	//
 	// It returns whether it used the event. One it declines goes on to the views with OnWheel and the scroll views around the view, and past the window's content to its host, as though the view had no OnWheel, as native scroll views chain at their edges: a scrollback at its top passes a notch up to the page around it. A touchpad's gesture follows the answer to its first event, GestureBegan where the platform reports phases, and its momentum the gesture; the answers to the rest are not asked for.
 	OnWheel func(WheelEvent) bool
-	// WheelNotchesOnly gives OnWheel only a mouse wheel's notches: a touchpad's scrolls pass on to the scroll views around the view, keeping their native feel and glide, as a terminal's scrollback steps lines for a wheel but follows the fingers.
-	WheelNotchesOnly bool
+	// WheelActivation restricts which wheel or touchpad scrolls OnWheel
+	// takes: Source selects discrete mouse-wheel notches only (WheelNotches,
+	// leaving touchpad scrolls native as a terminal's scrollback does) or
+	// continuous touchpad gestures only (WheelTouchpad), and
+	// MinHorizontalRatio requires shallow sideways movement, such as a row's
+	// swipe. Unmatched scrolls pass on around the view as though it had no
+	// OnWheel; once the view takes a touchpad gesture, the rest of the
+	// gesture follows it whichever way it turns.
+	WheelActivation WheelActivation
 	// PanValues are animated values a drag on the view moves on the
 	// platform's main thread, by its translation from where they were as
 	// it began, with no engine work per move. They need no OnPan.
@@ -316,7 +329,9 @@ type View struct {
 	OnAccessibilityAction    func(name string)
 	// Accessible makes the view one element: its descendants are not
 	// exposed separately, and without a label it reads their text.
-	Accessible                bool
+	Accessible bool
+	// YieldsToControls exposes the view's Role and Label, and keeps it a Tab stop, only while nothing inside it is an accessible control; while something is, the view is no element and assistive technology reaches the controls: base/textview's custom images.
+	YieldsToControls          bool
 	ImportantForAccessibility Importance
 	// AccessibilityElementsHidden hides the view and its subtree from
 	// assistive technology while it returns true, as content behind a
@@ -582,7 +597,7 @@ type Input struct {
 	ReturnKeyType  ReturnKeyType
 	SubmitBehavior SubmitBehavior
 	AutoCapitalize AutoCapitalize
-	// NoAutoCorrect turns the system's autocorrection off.
+	// NoAutoCorrect turns the system's autocorrection off, with the smart quotes, smart dashes and text replacement of macOS and iOS: set it on a field for code, names or addresses, which must stay as typed.
 	NoAutoCorrect bool
 	// AutoComplete says what the field holds, for the system's autofill.
 	AutoComplete AutoComplete
@@ -685,10 +700,14 @@ type Input struct {
 	Invalid                      func() bool
 	// Role is what it is for assistive technology, a text field when 0; RoleSearchField keeps it a text field that reads as a search field.
 	Role Role
-	// ReadonlyFunc and KeyboardTypeFunc are Readonly and KeyboardType
-	// following what they read.
-	ReadonlyFunc     func() bool
-	KeyboardTypeFunc func() KeyboardType
+	// These are Masked, Readonly, KeyboardType, ReturnKeyType and
+	// SubmitBehavior following what they read, so a field changes them
+	// where it is, with its text, selection and focus.
+	MaskedFunc         func() bool
+	ReadonlyFunc       func() bool
+	KeyboardTypeFunc   func() KeyboardType
+	ReturnKeyTypeFunc  func() ReturnKeyType
+	SubmitBehaviorFunc func() SubmitBehavior
 	// AccessibilityValue, AccessibilityActions and OnAccessibilityAction
 	// are as a View's, for a field that is a spin button.
 	AccessibilityValue func() AccessibilityValue
@@ -713,7 +732,9 @@ type Scroll struct {
 	Class      string
 	Horizontal bool
 	// NoShrink keeps the scroll view from shrinking below its requested size.
-	NoShrink      bool
+	NoShrink bool
+	// FlexContent makes it stand in for a plain box around its children until they do not fit: it grows while one of them grows or takes a percentage of its room, a Scroll or List in it shrinks, as the boxes around one do, to take the room left and scroll itself, and the user cannot drag or bounce it while there is nothing more to see.
+	FlexContent   bool
 	HideIndicator bool
 	// Bar draws its scroll bar in place of the platform's indicator, over
 	// the app's (Scope.SetScrollbars).
@@ -1252,6 +1273,18 @@ func (r *Ref) ScrollToIndexAt(index int, viewPosition float32, viewOffset Points
 		animated: animated})
 }
 
+// RevealIndex scrolls the element, a List, the least that shows row index
+// whole, as Reveal's ScrollAlignNearest: not at all while it shows whole,
+// and to its start when it is longer than the viewport. The list follows
+// the row as ScrollToIndexAt's does.
+func (r *Ref) RevealIndex(index int, animated bool) {
+	if !r.placed() || r.n.list == nil {
+		return
+	}
+	r.dropScrollBy()
+	r.t.listCommand(r.n.list, listCommand{pin: &listPin{index: max(index, 0), nearest: true}, animated: animated})
+}
+
 // Blur takes keyboard focus away from the element.
 func (r *Ref) Blur() {
 	if r.placed() {
@@ -1291,6 +1324,9 @@ type Image struct {
 	// Still decodes only the first frame of animated images (GIF, WebP,
 	// APNG) and attaches no frame animation.
 	Still bool
+	// StillFunc, when set, is read instead of Still and followed as it
+	// changes, so an image reused for another picture switches in place.
+	StillFunc func() bool
 	// HitTestAlpha is the minimum picture opacity, from 0 to 1, at which
 	// a painted window takes the pointer on macOS and Windows. Zero
 	// counts the whole image view.
@@ -1462,6 +1498,8 @@ type Modal struct {
 	// IOS and Android hold the props only iOS, or only Android, has.
 	IOS     IOSModalProps
 	Android AndroidModalProps
+	// NoAutoFocus keeps it from giving the keyboard focus to its first enabled control as it shows, as it does on desktops, desktop browsers included, unless the app focuses something in it.
+	NoAutoFocus bool
 	// StatusBar is set over the app's status bar while the modal is in
 	// the tree.
 	StatusBar     StatusBarSetting
@@ -1539,7 +1577,7 @@ type Screen struct {
 	// toolbar on macOS, an expandable search field in Android's top app bar,
 	// and an inline search input in ui.NavHeader elsewhere.
 	Search *HeaderSearch
-	// HeaderLeft, HeaderRight and HeaderTitle are views the system header shows at its start, at its end and in place of the title. HeaderLeft and HeaderRight take their content's size; HeaderTitle fills the room the bar leaves between its ends when its views grow or take a percentage width, and otherwise takes its content's size bounded by that room.
+	// HeaderLeft, HeaderRight and HeaderTitle are views the system header shows at its start, at its end and in place of the title. HeaderLeft and HeaderRight take their content's size, and no button on iOS while they have none; HeaderTitle fills the room the bar leaves between its ends when its views grow or take a percentage width, and otherwise takes its content's size bounded by that room.
 	HeaderLeft, HeaderRight, HeaderTitle Node
 	// IOS and Android hold what only their platform's header has.
 	IOS     IOSScreenProps
@@ -1549,6 +1587,11 @@ type Screen struct {
 	// HeaderTransparent lays the content out under a header without a
 	// background.
 	HeaderTransparent bool
+	// HeaderBackgroundOnScroll, with HeaderTransparent, keeps the system
+	// header clear while the content rests at its top and shows its
+	// background (HeaderStyle's Background or the platform's default) once
+	// the content scrolls under it (iOS and Android; ignored elsewhere).
+	HeaderBackgroundOnScroll bool
 	// HeaderLargeTitle shows a collapsing large title on iOS and Android.
 	HeaderLargeTitle bool
 	// HeaderBackHidden hides the back button.

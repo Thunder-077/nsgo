@@ -89,6 +89,8 @@ type Options struct {
 	PickImages func(driver.PickRequest, func([]driver.PickedFile))
 	// PickFiles, when set, answers the file picks the app asks for in place of the system's picker: done takes the files picked, none when the user cancels, and may be called on any goroutine. macOS, Windows and Linux use it; the other targets show their picker.
 	PickFiles func(driver.FilesRequest, func([]driver.File))
+	// PickMedia, when set, answers the media picks the app asks for in place of the system's picker: done takes the files picked, none when the user cancels, and may be called on any goroutine. macOS, Windows and Linux use it; the other targets show their picker.
+	PickMedia func(driver.MediaRequest, func([]driver.File))
 	// PickDirectories, when set, answers the folder picks the app asks for in place of the system's picker: done takes the folders picked, none when the user cancels, and may be called on any goroutine. macOS, Windows and Linux use it; the other targets show their picker.
 	PickDirectories func(driver.DirectoriesRequest, func([]driver.Directory))
 	// SaveFile, when set, answers the saves the app asks for in place of the system's save dialog: done takes the destination, "" when the user cancels, and may be called on any goroutine. macOS, Windows and Linux use it; the other targets show their dialog.
@@ -97,7 +99,7 @@ type Options struct {
 	TakePhoto func(driver.PickRequest, func(*driver.PickedFile, error))
 	// ScanCode, when set, answers the codes the app asks to scan in place of the platform's camera, on every target: done takes the code read, nil when the user closes the scanner, or why it failed, and may be called on any goroutine.
 	ScanCode func(driver.ScanRequest, func(*driver.ScannedCode, error))
-	// Answer, when set, sees each permission request (driver.ItemPermission and ItemNotificationPermission), notification to show (ItemShowNotification) and URL to open (ItemOpenURL) of the app's surfaces before the platform does, on every target, with the number of its surface as Observe has it, and reports whether the test answers it instead: the platform then never sees it, and the test answers through dispatch, on any goroutine, as the platform would. It runs on the engine's goroutine, may not block, and may not keep it.
+	// Answer, when set, sees each permission request (driver.ItemPermission and ItemNotificationPermission), notification to show (ItemShowNotification), URL to open (ItemOpenURL) and file to open, reveal or trash (ItemOpenFile, ItemRevealFile and ItemTrashFile) of the app's surfaces before the platform does, on every target, with the number of its surface as Observe has it, and reports whether the test answers it instead: the platform then never sees it, and the test answers through dispatch, on any goroutine, as the platform would. It runs on the engine's goroutine, may not block, and may not keep it.
 	Answer func(surface uint32, it *driver.MountItem, dispatch func(driver.Event)) bool
 }
 
@@ -237,6 +239,12 @@ type BlurWindowSurface interface {
 // TabBarSurface chooses one of the native tab bar's items by index.
 type TabBarSurface interface {
 	SelectTab(id driver.NodeID, index int) error
+}
+
+// PlacedViewsSurface is a surface whose platform gives some of the app's views their place itself, which the engine does not know: a screen's header views in the system's bar.
+type PlacedViewsSurface interface {
+	// PlacedViews returns the surface point of the top left of each of the views ids that the platform shows, leaving out the others.
+	PlacedViews(ids []driver.NodeID) (map[driver.NodeID]driver.Point, error)
 }
 
 // TextSelectionSurface moves the focused native field's selection in UTF-16

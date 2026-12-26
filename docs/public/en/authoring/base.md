@@ -77,7 +77,7 @@ base.Slider{
 }
 ```
 
-`Axis` makes it vertical, `Marks` adds ticks, and `OnChangeEnd` reports when a drag stops.
+`Axis` makes it vertical, `Marks` adds ticks, and `OnChangeEnd` reports when a drag stops or a held key comes up.
 
 ## Rating
 
@@ -133,6 +133,8 @@ base.Tabs{Label: "Sections", IndicatorStyle: core.Style{Height: core.Pt(2), Back
 }}
 ```
 
+A tab's `Controls` lists the view that shows its content; with `core.RoleTabPanel`, that view is named by the tab ([Accessibility](../accessibility.md#lists-and-tab-panels)).
+
 The arrow keys move between tabs. `Axis` picks one pair, Left and Right for a row or Up and Down for a column, and leaves the other to the page, such as a scroll view around the list: `Axis: new(base.Horizontal)`.
 
 ## Dialog
@@ -157,7 +159,7 @@ Its `Input` asks for text, as `cx.ShowAlert`'s does ([services](../services.md#a
 
 ## Menu
 
-`base.Menu` opens items from your trigger, and `base.ContextMenu` at the pointer (keeping only one drawn context menu open per environment). Set `NoCloseOnPressOutside` on `Menu`, `ContextMenu` or `Popover` to keep a popup open on presses outside while still reporting `OnCancel` on desktops. `Checked` makes an item checkable, and `Indicator` draws its mark:
+`base.Menu` opens items from your trigger, and `base.ContextMenu` at the pointer or at `AnchorAt` when opened through `Open` (keeping only one drawn context menu open per environment; `NoLongPress` disables `ContextMenu`'s built-in touch hold trigger). Set `NoCloseOnPressOutside` on `Menu`, `ContextMenu` or `Popover` to keep a popup open on presses outside while still reporting `OnCancel` on desktops, or `ConsumeOutsidePress` on `Menu` or `ContextMenu` so a press outside closes the popup without reaching what is underneath. `Checked` makes an item checkable, and `Indicator` draws its mark:
 
 ```go
 base.Menu{Trigger: core.Text{Content: "Actions"}, Children: []core.Node{

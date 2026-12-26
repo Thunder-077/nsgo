@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
@@ -126,6 +127,7 @@ func (e *pipelineEntries) selectEntries(vertex, fragment, compute string) (*shad
 	if err != nil {
 		return nil, pipelineError(e.src, err)
 	}
+	p.MemoizeRayQuery()
 	if e.programs == nil {
 		e.programs = make(map[pipelineEntryNames]*shaderir.Program)
 	}
@@ -484,6 +486,7 @@ func compilePipelineModule(m *module, src string) *PipelineProgram {
 	}
 	c.checkPrivateAlias(entryInfos)
 	c.compileReachedBuiltins(entryInfos, compiledBuiltins)
+	p.MemoizeRayQuery()
 	return res
 }
 
@@ -553,7 +556,7 @@ func (c *checker) compileVertexEntry(f *fnDecl) *fnInfo {
 		plan := paramPlan{name: prm.name, pos: prm.pos, t: t}
 		if t.k == kStruct && t.st != nil {
 			for i, fld := range t.st.fields {
-				fb := parseStageField(fld.name, fld.t, fld.attrs, fld.pos, i, false)
+				fb := parseStageField(fld.name, fld.t, fld.attrs, fld.pos, i, vertexInput)
 				if fb.builtin == shaderir.BuiltinNone {
 					fb.irIdx = len(p.Attributes)
 					p.Attributes = append(p.Attributes, fld.t.ir())
@@ -566,7 +569,7 @@ func (c *checker) compileVertexEntry(f *fnDecl) *fnInfo {
 				plan.fields = append(plan.fields, fb)
 			}
 		} else {
-			fb := parseStageField(prm.name, t, prm.attrs, prm.pos, -1, false)
+			fb := parseStageField(prm.name, t, prm.attrs, prm.pos, -1, vertexInput)
 			if fb.builtin == shaderir.BuiltinNone {
 				fb.irIdx = len(p.Attributes)
 				p.Attributes = append(p.Attributes, t.ir())
@@ -594,7 +597,7 @@ func (c *checker) compileVertexEntry(f *fnDecl) *fnInfo {
 	na := len(p.Attributes)
 	if retT.k == kStruct && retT.st != nil {
 		for i, fld := range retT.st.fields {
-			fb := parseStageField(fld.name, fld.t, fld.attrs, fld.pos, i, false)
+			fb := parseStageField(fld.name, fld.t, fld.attrs, fld.pos, i, vertexOutput)
 			if fb.builtin == shaderir.BuiltinPosition {
 				fb.isPos = true
 				fb.irIdx = na
@@ -611,7 +614,7 @@ func (c *checker) compileVertexEntry(f *fnDecl) *fnInfo {
 			outFields = append(outFields, fb)
 		}
 	} else {
-		fb := parseStageField("position", retT, f.retAttrs, f.ret.pos, -1, false)
+		fb := parseStageField("position", retT, f.retAttrs, f.ret.pos, -1, vertexOutput)
 		if fb.builtin != shaderir.BuiltinPosition {
 			fail(f.ret.pos, "@vertex %s return value must be @builtin(position)", f.name)
 		}
@@ -688,6 +691,7 @@ func (c *checker) compileVertexEntry(f *fnDecl) *fnInfo {
 
 	c.emitInitPrivates(&top.Stmts)
 	c.stmts(f.body.stmts, &top.Stmts)
+	checkFragmentOnly(info, "vertex")
 	if reachWorkgroup(info) {
 		fail(f.pos, "var<workgroup> is only allowed in @compute shaders")
 	}
@@ -749,7 +753,7 @@ func (c *checker) compileFragmentEntry(f *fnDecl) *fnInfo {
 		plan := paramPlan{name: prm.name, pos: prm.pos, t: t}
 		if t.k == kStruct && t.st != nil {
 			for i, fld := range t.st.fields {
-				fb := parseStageField(fld.name, fld.t, fld.attrs, fld.pos, i, false)
+				fb := parseStageField(fld.name, fld.t, fld.attrs, fld.pos, i, fragmentInput)
 				if fb.builtin == shaderir.BuiltinPosition {
 					fb.irIdx = 0
 				} else if fb.builtin == shaderir.BuiltinNone {
@@ -758,7 +762,7 @@ func (c *checker) compileFragmentEntry(f *fnDecl) *fnInfo {
 				plan.fields = append(plan.fields, fb)
 			}
 		} else {
-			fb := parseStageField(prm.name, t, prm.attrs, prm.pos, -1, false)
+			fb := parseStageField(prm.name, t, prm.attrs, prm.pos, -1, fragmentInput)
 			if fb.builtin == shaderir.BuiltinPosition {
 				fb.irIdx = 0
 			} else if fb.builtin == shaderir.BuiltinNone {
@@ -790,7 +794,7 @@ func (c *checker) compileFragmentEntry(f *fnDecl) *fnInfo {
 			seenLoc := map[uint32]bool{}
 			seenDepth := false
 			for i, fld := range retT.st.fields {
-				fb := parseStageField(fld.name, fld.t, fld.attrs, fld.pos, i, true)
+				fb := parseStageField(fld.name, fld.t, fld.attrs, fld.pos, i, fragmentOutput)
 				if fb.builtin == shaderir.BuiltinFragDepth {
 					if seenDepth {
 						fail(fld.pos, "@fragment %s output declares @builtin(frag_depth) twice", f.name)
@@ -821,7 +825,7 @@ func (c *checker) compileFragmentEntry(f *fnDecl) *fnInfo {
 				outFields = append(outFields, fb)
 			}
 		} else if _, ok := attrString(f.retAttrs, "builtin"); ok {
-			fb := parseStageField("depth", retT, f.retAttrs, f.ret.pos, -1, true)
+			fb := parseStageField("depth", retT, f.retAttrs, f.ret.pos, -1, fragmentOutput)
 			if fb.builtin != shaderir.BuiltinFragDepth {
 				fail(f.ret.pos, "@fragment %s output builtin @builtin(%s) is not supported yet", f.name, fb.builtin)
 			}
@@ -1023,6 +1027,7 @@ func (c *checker) compileComputeEntry(f *fnDecl) *fnInfo {
 
 	c.emitInitPrivates(&top.Stmts)
 	c.stmts(f.body.stmts, &top.Stmts)
+	checkFragmentOnly(info, "compute")
 	c.pop()
 	for _, b := range c.cur.blocks {
 		b.LocalVarIndexOffset = len(top.LocalVars)
@@ -1424,6 +1429,43 @@ func (c *checker) freezePointerExpr(e shaderir.Expr, out *[]shaderir.Stmt) shade
 	return e
 }
 
+// fragmentOnlyBuiltins take derivatives, stated or implied by the mip level they pick, which only a fragment shader has.
+var fragmentOnlyBuiltins = map[string]bool{
+	"dpdx": true, "dpdxCoarse": true, "dpdxFine": true,
+	"dpdy": true, "dpdyCoarse": true, "dpdyFine": true,
+	"fwidth": true, "fwidthCoarse": true, "fwidthFine": true,
+	"textureSample": true, "textureSampleBias": true, "textureSampleCompare": true,
+}
+
+// useFragmentOnly records that the function being written uses name, for checkFragmentOnly: a helper has no stage of its own, only those of the entry points that reach it.
+func (c *checker) useFragmentOnly(name string, pos int) {
+	if c.cur != nil && c.cur.info.fragmentOnly == nil {
+		c.cur.info.fragmentOnly = &fragmentOnlyUse{name: name, pos: pos}
+	}
+}
+
+// checkFragmentOnly fails when entry, a vertex or compute entry point as stage says, or a function it reaches uses what WGSL allows only in a fragment shader (#6053).
+func checkFragmentOnly(entry *fnInfo, stage string) {
+	seen := map[*fnInfo]bool{}
+	var walk func(*fnInfo)
+	walk = func(f *fnInfo) {
+		if seen[f] {
+			return
+		}
+		seen[f] = true
+		if use := f.fragmentOnly; use != nil {
+			if f == entry {
+				fail(use.pos, "%s is not allowed in a %s shader", use.name, stage)
+			}
+			fail(use.pos, "%s is not allowed in a %s shader, and @%s %s reaches it through %s", use.name, stage, stage, entry.decl.name, f.decl.name)
+		}
+		for _, g := range f.calls {
+			walk(g)
+		}
+	}
+	walk(entry)
+}
+
 func reachWorkgroup(f *fnInfo) bool {
 	seen := map[*fnInfo]bool{}
 	var walk func(*fnInfo) bool
@@ -1581,6 +1623,7 @@ func parseComputeField(name string, t ty, attrs []attr, pos int, fieldIdx int) s
 	if !ok {
 		fail(pos, "@compute parameter %s requires a compute @builtin(...)", name)
 	}
+	checkBuiltinUse(name, b, pos, computeInput)
 	switch b {
 	case "global_invocation_id":
 		if !t.equal(vec(kU32, 3)) {
@@ -1647,13 +1690,60 @@ func attrString(attrs []attr, name string) (string, bool) {
 	return "", false
 }
 
-// parseStageField reads a stage input or output's built-in or location, fragOut telling whether it is a fragment output, the only place frag_depth may appear.
-func parseStageField(name string, t ty, attrs []attr, pos int, fieldIdx int, fragOut bool) stageFieldBinding {
+// stageUse is where a stage input or output sits, which decides the built-ins WGSL allows on it.
+type stageUse uint8
+
+const (
+	vertexInput stageUse = iota
+	vertexOutput
+	fragmentInput
+	fragmentOutput
+	computeInput
+)
+
+func (u stageUse) String() string {
+	return [...]string{"@vertex input", "@vertex output", "@fragment input", "@fragment output", "@compute input"}[u]
+}
+
+// builtinUses lists where the WGSL spec allows each built-in value, so one in the wrong stage or direction is refused rather than read as something else, as Tint and Naga refuse it (#5912). Built-ins NSGo does not implement are listed too, so a misplaced one gets the same error as on the web.
+var builtinUses = map[string][]stageUse{
+	"position":               {vertexOutput, fragmentInput},
+	"vertex_index":           {vertexInput},
+	"instance_index":         {vertexInput},
+	"front_facing":           {fragmentInput},
+	"frag_depth":             {fragmentOutput},
+	"sample_index":           {fragmentInput},
+	"sample_mask":            {fragmentInput, fragmentOutput},
+	"clip_distances":         {vertexOutput},
+	"primitive_index":        {fragmentInput},
+	"local_invocation_id":    {computeInput},
+	"local_invocation_index": {computeInput},
+	"global_invocation_id":   {computeInput},
+	"workgroup_id":           {computeInput},
+	"num_workgroups":         {computeInput},
+}
+
+// checkBuiltinUse fails when WGSL does not allow built-in b, which name declares, at use.
+func checkBuiltinUse(name, b string, pos int, use stageUse) {
+	uses, known := builtinUses[b]
+	if !known || slices.Contains(uses, use) {
+		return
+	}
+	where := make([]string, len(uses))
+	for i, u := range uses {
+		where[i] = u.String()
+	}
+	fail(pos, "%s: @builtin(%s) is a %s, not a %s", name, b, strings.Join(where, " or "), use)
+}
+
+// parseStageField reads the built-in or location of a vertex or fragment input or output at use.
+func parseStageField(name string, t ty, attrs []attr, pos int, fieldIdx int, use stageUse) stageFieldBinding {
 	if containsAtomic(t) {
 		fail(pos, "stage input/output %s cannot contain atomic types", name)
 	}
 	fb := stageFieldBinding{fieldIdx: fieldIdx, name: name, t: t}
 	if b, ok := attrString(attrs, "builtin"); ok {
+		checkBuiltinUse(name, b, pos, use)
 		switch b {
 		case "position":
 			if !t.equal(vec(kF32, 4)) {
@@ -1676,15 +1766,15 @@ func parseStageField(name string, t ty, attrs []attr, pos int, fieldIdx int, fra
 			}
 			fb.builtin = shaderir.BuiltinFrontFacing
 		case "frag_depth":
-			if !fragOut {
-				fail(pos, "%s: @builtin(frag_depth) is only a @fragment output", name)
-			}
 			if t.k != kF32 {
 				fail(pos, "@builtin(frag_depth) must have type f32, not %s", t)
 			}
 			fb.builtin = shaderir.BuiltinFragDepth
 		default:
-			fail(pos, "unsupported @builtin(%s)", b)
+			if _, known := builtinUses[b]; known {
+				fail(pos, "%s: @builtin(%s) is not supported yet", name, b)
+			}
+			fail(pos, "%s: unknown @builtin(%s)", name, b)
 		}
 		return fb
 	}

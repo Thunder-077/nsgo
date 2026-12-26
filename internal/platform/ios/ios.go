@@ -69,8 +69,17 @@ type view struct {
 	oversizedText        bool
 	// up is the view the batches inserted v in, nil while v is out of the tree.
 	up *view
-	// menuButton is the clear button over v's content that opens its menu (ItemViewMenu), 0 when it has none.
+	// menuButton is the button over v's content that opens its menu (ItemViewMenu), 0 when it has none: clear, or the glass that holds the content (backdropMenuGlass).
 	menuButton objc.ID
+	// menuGlass is what menuButton's glass was last made of, and menuHolder the view in it that holds v's container.
+	menuGlass  menuGlass
+	menuHolder objc.ID
+	// menuOpen says the menu shows, morphed out of menuButton's glass, so v draws nothing around its content.
+	menuOpen bool
+	// menuShows counts the times the menu showed, so one closing says nothing of one that opened since.
+	menuShows int
+	// decorFades has the restyle under way ease what v draws around its content in or out (setMenuOpen).
+	decorFades bool
 	// transformed is set once the layer has drawn a transform or keyframes,
 	// and stays set while a transition back to identity may still play.
 	transformed bool
@@ -116,6 +125,10 @@ type view struct {
 	bar         *navBar // a screen's system header
 	// headerWrap holds a header view in its screen's bar.
 	headerWrap objc.ID
+	// headerItem is its bar button, kept so the bar keeps the item in place,
+	// and header the screen whose Left or Right it is (nav.go).
+	headerItem objc.ID
+	header     *view
 	drawMu     sync.Mutex      // guards drawing between main thread and async CALayer draws
 	drawing    *driver.Drawing // a canvas's
 	played     []driver.DrawOp // the ops it last drew, its bound arguments' values in place
@@ -183,9 +196,11 @@ type view struct {
 	// drawn is the style its layer was last drawn with, once styled, and
 	// the default style before. born is the batch that created it, whose
 	// style shows at once.
-	drawn  *driver.ViewStyle
-	styled bool
-	born   uint64
+	drawn *driver.ViewStyle
+	// keyframeGate holds the view's keyframes back under reduced motion.
+	keyframeGate driver.KeyframeGate
+	styled       bool
+	born         uint64
 
 	component driver.NativeComponent // a native view's
 	// componentView is the component's view, which fills the box: views
@@ -201,8 +216,9 @@ type surface struct {
 	splits map[*splitView]bool
 	// commitPool drains Objective-C autoreleased objects created on the engine
 	// goroutine during each commit (BeginCommit/EndCommit).
-	commitPool apple.CommitPool
-	viewDrop   bool
+	commitPool     apple.CommitPool
+	viewDrop       bool
+	fileDropTarget *view
 	// shareWake schedules the App Group inbox when the containing app activates.
 	shareWake func()
 
@@ -301,6 +317,7 @@ type surface struct {
 
 	keys       []driver.KeyBinding // the keymap's bindings
 	keyMatcher driver.KeyMatcher
+	keyLayout  driver.KeyLayout
 	// keysHeld are the hardware keys whose down was reported, by UIKeyboardHIDUsage: the view the down went to, 0 for none, and the name it reported, which the key's up reports wherever the focus has gone since.
 	keysHeld map[int]heldKey
 	heldKeys bool // ItemKeymap's HeldKeys: report every hardware key going down and up, not only a focused view's
@@ -322,18 +339,13 @@ type surface struct {
 	// The active scope's orientation set and UIKit's orientation before it.
 	requestedOrientation driver.Orientation
 	previousOrientation  uint
-	// tops is the screen each stack shows, as the core last said, slides
-	// the stacks whose screens move, and changes the stacks a batch
-	// changes the screens of (nav.go).
-	tops    map[*view]*view
-	slides  map[*view]*slide
-	changes []stackChange
-	// spareBar is a navigation bar laid out ahead of the next screen that
-	// needs one, warmBarTimer delays warming past the current frame commit,
-	// and warmBarGen invalidates queued callbacks on release (nav.go).
-	spareBar     *navBar
-	warmBarTimer *time.Timer
-	warmBarGen   uint64
+	// navs are the stacks' navigation controllers, changed those a batch
+	// changes the screens of, covering the screens showing that it hides or
+	// deletes, and leaving those it deletes (navstack.go).
+	navs     map[*view]*navStack
+	changed  []*navStack
+	covering []*view
+	leaving  []*goneScreen
 	// history is how many entries back goes through (ItemHistory).
 	history int
 	// modals are those shown, oldest first; topmostCaptures are input-capturing Topmost overlays shown, oldest first; focusScope is the active capture overlay or modal (on an Apple TV); focused is the explicitly focused view, or tvOS focus engine's, and focusBack the one to give it back to as a scope goes.
@@ -491,6 +503,7 @@ func loadUIKit() {
 	registerNav()
 	registerSelection()
 	registerContent()
+	registerMenuButton()
 	// The rule classes carry the views' methods too, as siblings of the
 	// plain classes: a view changes between them with object_setClass, so
 	// neither is a subclass of the other and a send to super reaches UIKit.
@@ -699,7 +712,7 @@ func useMainBundleResources() {
 // newSurface is the surface the scene shows root in; a test host's has no
 // root until the test opens one.
 func newSurface(root engine.App, opts Options) *surface {
-	s := &surface{app: root, id: opts.ID, epoch: time.Now(), motions: map[*view]*apple.LayoutMotion{}, tops: map[*view]*view{}, slides: map[*view]*slide{}, appearance: opts.Appearance,
+	s := &surface{app: root, id: opts.ID, epoch: time.Now(), motions: map[*view]*apple.LayoutMotion{}, appearance: opts.Appearance,
 		components: opts.Components, unknown: map[string]bool{}, accessories: map[driver.NodeID]*view{}, ownTexts: map[driver.NodeID]*view{},
 		perfOn: opts.Perf}
 	if automationBuild {
@@ -1203,6 +1216,10 @@ func (iosEnvProbe) ProbeEnv(_ uint32, group driver.EnvLazy, env *driver.Environm
 			env.GPU = !tv && apple.GPUSupported()
 			iosProbed.Or(uint32(driver.EnvLazyGPU))
 		}
+		if group&driver.EnvLazyCanvasShaders != 0 {
+			env.CanvasShaders = apple.GPUSupported()
+			iosProbed.Or(uint32(driver.EnvLazyCanvasShaders))
+		}
 		if group&driver.EnvLazyStore != 0 {
 			env.Purchases = apple.PurchasesAvailable()
 			env.AgeRange = !tv && apple.AgeRangeAvailable()
@@ -1338,6 +1355,14 @@ func (s *surface) buildEnvironment(lazy bool) driver.Environment {
 		}
 	}
 
+	// Canvases shade through Metal on tvOS too (apple.EnableCanvasShaders).
+	var canvasShadersOK bool
+	if lazy && probed&driver.EnvLazyCanvasShaders == 0 {
+		lazyMask |= driver.EnvLazyCanvasShaders
+	} else {
+		canvasShadersOK = apple.GPUSupported()
+	}
+
 	var hapticsOK bool
 	if !isTV {
 		if lazy && probed&driver.EnvLazyMedia == 0 {
@@ -1412,6 +1437,7 @@ func (s *surface) buildEnvironment(lazy bool) driver.Environment {
 		ageRange:         ageRangeOK,
 		notifications:    notifOK,
 		gpu:              gpuOK,
+		canvasShaders:    canvasShadersOK,
 		hardwareKeyboard: hardwareKeyboardAttached(),
 	})
 	env.HapticPatterns = hapticsOK
@@ -1486,7 +1512,11 @@ func (s *surface) refresh() {
 	if !s.envSet || !env.Equal(s.env) {
 		darkChanged := env.Dark != s.env.Dark
 		rescale := env.PixelRatio != s.env.PixelRatio
+		wasReduced := s.motionReduced()
 		s.env = env
+		if s.motionReduced() != wasReduced {
+			s.reviseKeyframes()
+		}
 		s.envSet = true
 		s.engine.SetEnvironment(env)
 		if rescale {
@@ -1615,6 +1645,12 @@ func (s *surface) topController() objc.ID {
 // alert presents a over whatever the window shows; the action chosen goes
 // to the engine as EventAlert.
 func (s *surface) alert(a *driver.AlertConfig) {
+	id := a.ID
+	s.showAlert(a, func(ctrl objc.ID, index int) { s.engine.Dispatch(alertAnswer(ctrl, id, index)) })
+}
+
+// showAlert is alert with reply given the answer: the alert's controller, whose field holds the text, or 0, and the index of the action, or -1. It returns the controller.
+func (s *surface) showAlert(a *driver.AlertConfig, reply func(ctrl objc.ID, index int)) objc.ID {
 	const styleSheet, styleAlert = 0, 1
 	style := styleAlert
 	if a.Sheet {
@@ -1643,7 +1679,7 @@ func (s *surface) alert(a *driver.AlertConfig) {
 				delete(s.alerts, id)
 			}
 			stopField()
-			s.engine.Dispatch(alertAnswer(ctrl, id, index))
+			reply(ctrl, index)
 		})
 		action := objc.ID(apple.Class("UIAlertAction")).Send(sel("actionWithTitle:style:handler:"),
 			apple.NSString(label), style, handler)
@@ -1712,7 +1748,7 @@ func (s *surface) alert(a *driver.AlertConfig) {
 					if s.alerts != nil {
 						delete(s.alerts, id)
 					}
-					s.engine.Dispatch(driver.Event{Kind: driver.EventAlert, Count: id, Index: -1})
+					reply(0, -1)
 				})
 				action := objc.ID(apple.Class("UIAlertAction")).Send(sel("actionWithTitle:style:handler:"),
 					objc.ID(0), actionCancel, handler)
@@ -1731,7 +1767,7 @@ func (s *surface) alert(a *driver.AlertConfig) {
 	}
 	if !field || !a.Input.SelectAll {
 		top.Send(sel("presentViewController:animated:completion:"), ctrl, true, objc.ID(0))
-		return
+		return ctrl
 	}
 	// The field takes the focus as the alert shows; then its text is
 	// selected, so typing replaces it.
@@ -1742,6 +1778,7 @@ func (s *surface) alert(a *driver.AlertConfig) {
 	})
 	top.Send(sel("presentViewController:animated:completion:"), ctrl, true, shown)
 	shown.Release()
+	return ctrl
 }
 
 // alertAnswer is the EventAlert answering alert id of controller ctrl with the action at index, carrying the text in its field, if it has one.
@@ -1929,9 +1966,12 @@ func (s *surface) apply(b *driver.MountBatch) {
 		s.inBatch = false
 		clear(s.batchAnnounced)
 	}()
-	if len(s.splits) > 0 {
-		defer s.settleSplits()
-	}
+	defer func() {
+		// The splits this batch makes too.
+		if len(s.splits) > 0 {
+			s.settleSplits()
+		}
+	}()
 	type activeChange struct {
 		v    *view
 		prev driver.NodeID
@@ -2042,7 +2082,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 			continue
 		case driver.ItemSetClipboard:
 			if pasteboard := generalPasteboard(); pasteboard != 0 {
-				generalWrite.setClipboard(pasteboard, it.Value, it.On, it.Time)
+				generalWrite.setClipboard(pasteboard, it.Value, it.HTML(), it.On, it.Time)
 			} else if it.Count != 0 {
 				s.engine.Dispatch(driver.Event{Kind: driver.EventClipboard, Count: it.Count, Data: driver.ClipboardResult{Err: errNoPasteboard}})
 			}
@@ -2152,7 +2192,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 		case driver.ItemCheckForUpdates:
 			s.checkForUpdates(it.Count)
 			continue
-		case driver.ItemPickImages, driver.ItemPickFiles, driver.ItemPickDirectories,
+		case driver.ItemPickImages, driver.ItemPickMedia, driver.ItemPickFiles, driver.ItemPickDirectories,
 			driver.ItemOpenDirectory, driver.ItemReleaseDirectory, driver.ItemOpenFile,
 			driver.ItemShare, driver.ItemSaveFile:
 			if handle, ok := filePickers.Get(); ok {
@@ -2292,21 +2332,20 @@ func (s *surface) apply(b *driver.MountBatch) {
 		switch it.Kind {
 		case driver.ItemDelete:
 			v.up = nil
-			if v.bar != nil {
-				s.touchStack(s.stackOf(v))
-			}
-			s.delete(v, s.keepScreen(v) || s.vanish(v, lb))
+			s.delete(v, s.leaves(v.native) || s.vanish(v, lb))
 		case driver.ItemRemove:
 			v.up = nil
-			if v.bar != nil {
-				s.touchStack(s.stackOf(v))
+			if st := s.stackOf(v); st != nil {
+				st.leave(v)
 			}
 			if v.sheet != nil {
 				s.dismissSheet(v)
 				v.presented = false
 				s.updateOrientations()
 			}
-			apple.Msg(v.native, selRemoveFromSuperview)
+			if !s.leaves(v.native) {
+				apple.Msg(v.native, selRemoveFromSuperview)
+			}
 		case driver.ItemInsert:
 			v.up = s.views[it.Parent]
 			if v.kind == driver.KindModal && v.isSheet() {
@@ -2318,11 +2357,6 @@ func (s *surface) apply(b *driver.MountBatch) {
 				}
 				break
 			}
-			if v.bar != nil {
-				s.touchStack(s.stackOf(v))
-				s.touchStack(s.views[it.Parent])
-				s.reportScreenInsets(v)
-			}
 			if v.split != nil {
 				// A split's column box shows in the split, wherever the core puts it.
 				v.split.placeBox(v)
@@ -2330,10 +2364,26 @@ func (s *surface) apply(b *driver.MountBatch) {
 				break
 			}
 			parent := s.views[it.Parent].children()
-			if it.Before == 0 || s.views[it.Before].native.Send(selSuperview) != parent {
+			var before *view
+			var next objc.ID
+			if it.Before != 0 {
+				before = s.views[it.Before]
+				next = before.native
+				if st := s.stackOf(before); st != nil {
+					next = st.holder
+				}
+				if next.Send(selSuperview) != parent {
+					next = 0
+				}
+			}
+			switch {
+			case v.bar != nil:
+				s.joinStack(v, s.views[it.Parent], before, next)
+				s.reportScreenInsets(v)
+			case next == 0:
 				apple.Msg(parent, selAddSubview, uintptr(v.native))
-			} else {
-				apple.Msg(parent, selInsertBelow, uintptr(v.native), uintptr(s.views[it.Before].native))
+			default:
+				apple.Msg(parent, selInsertBelow, uintptr(v.native), uintptr(next))
 			}
 			if v.kind == driver.KindModal && !v.presented {
 				v.presented = true
@@ -2342,31 +2392,31 @@ func (s *surface) apply(b *driver.MountBatch) {
 			}
 			if p := s.views[it.Parent]; p.menuButton != 0 {
 				// The menu button stays over the content it opens the menu from.
-				parent.Send(sel("bringSubviewToFront:"), p.menuButton)
-			}
-			if p := s.views[it.Parent]; p.bar != nil {
-				// The header stays over the screen's content.
-				parent.Send(sel("bringSubviewToFront:"), p.bar.bar)
-				if p.bar.searchBar != 0 {
-					parent.Send(sel("bringSubviewToFront:"), p.bar.searchBar)
-				}
+				p.native.Send(sel("bringSubviewToFront:"), p.menuButton)
 			}
 			s.appear(v, lb, it.Parent)
 		case driver.ItemOverflow:
 			v.overflow, v.transformedKids = it.Frame, it.Transformed
 			v.syncHitTestClass()
+			if v.menuButton != 0 {
+				v.placeGlass()
+			}
 		case driver.ItemMatch:
 			s.match(v, s.views[it.Before], lb)
 		case driver.ItemFrame:
 			if it.Frame.Size == (driver.Size{}) && s.covered(v) {
 				break
 			}
+			empty := v.empty()
 			s.setFrame(v, it, lb)
 			if v.bar != nil {
 				s.layoutBar(v)
 			}
 			if v.headerWrap != 0 {
 				s.sizeHeaderWrap(v)
+			}
+			if v.header != nil && v.empty() != empty {
+				s.headerSized(v)
 			}
 		case driver.ItemScreen:
 			s.configureScreen(v, it.Screen())
@@ -2390,9 +2440,8 @@ func (s *surface) apply(b *driver.MountBatch) {
 				// A rounded text's layer takes its exact frame (sizeContent).
 				v.sizeContent()
 			}
-			// Navigation screens have their hidden state toggled directly by nav.go;
-			// skip unchanged setHidden: only for ordinary views.
-			if v.bar != nil || it.ViewStyle.Hidden != prev.Hidden {
+			// A stack hides and shows its screens itself (navstack.go).
+			if it.ViewStyle.Hidden != prev.Hidden && s.stackOf(v) == nil {
 				var hidden uintptr
 				if it.ViewStyle.Hidden {
 					hidden = 1
@@ -2571,6 +2620,11 @@ func (s *surface) apply(b *driver.MountBatch) {
 		case driver.ItemEvents:
 			v.events = it.Events
 			v.setViewDrag(it.Events.Has(driver.EventViewDrag))
+			if it.Events.Has(driver.EventFileDrop) {
+				s.ensureDropInteraction()
+			} else if s.fileDropTarget == v {
+				s.setFileDropTarget(nil)
+			}
 			if v.input != nil {
 				v.input.fs.Events = it.Events
 			}
@@ -2659,14 +2713,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 		s.native.Send(selAddSubview, root.native)
 		s.directTree(root.native)
 	}
-	s.slideStacks()
-	for page, request := range transitions {
-		if sl := s.slides[s.stackOf(page)]; sl != nil && !sl.swipe {
-			sl.request = request
-		} else {
-			s.engine.Dispatch(driver.Event{Kind: driver.EventAnimation, Count: request, Finished: true})
-		}
-	}
+	s.syncStacks(transitions)
 	s.finish()
 	for _, ac := range activeChanged {
 		if int(ac.v.id) < len(s.views) && s.views[ac.v.id] == ac.v {
@@ -2818,6 +2865,9 @@ func (s *surface) create(kind driver.ViewKind, id driver.NodeID) *view {
 
 // delete releases v; kept leaves its native where it is, going away.
 func (s *surface) delete(v *view, kept bool) {
+	if s.fileDropTarget == v {
+		s.setFileDropTarget(nil)
+	}
 	if ch := canvases.Load(); ch != nil {
 		ch.releaseView(v)
 	}
@@ -2825,7 +2875,7 @@ func (s *surface) delete(v *view, kept bool) {
 		v.input.closeEditMenu()
 		v.input.dropMirror()
 	}
-	v.dropMenu()
+	v.forgetMenu()
 	if v.tsel != nil {
 		v.resignText()
 		v.tsel = nil
@@ -2833,7 +2883,6 @@ func (s *surface) delete(v *view, kept bool) {
 	delete(s.ownTexts, v.id)
 	if v.sc != nil {
 		s.clearDragHandoff(v)
-		v.releaseHandle()
 		releaseTVScroll(v)
 		for i := range v.sc.edges {
 			if ev := &v.sc.edges[i]; ev.holder != 0 {
@@ -2848,19 +2897,15 @@ func (s *surface) delete(v *view, kept bool) {
 		v.modalDismissed = true
 		s.engine.Dispatch(driver.Event{Kind: driver.EventModalDismissed, ID: v.id})
 	}
-	if sl := s.slides[v]; sl != nil {
-		s.endSlide(sl)
+	if st := s.navs[v]; st != nil {
+		st.close()
 	}
-	delete(s.tops, v)
 	if b := v.bar; b != nil {
 		s.clearSearch(v)
 		if tw := titleWraps[b.titleWrap]; tw != nil && tw.screen == v {
 			tw.screen = nil
 		}
-		delete(bars, b.bar)
-		b.bar.Send(selRelease)
-		b.item.Send(selRelease)
-		b.back.Send(selRelease)
+		s.dropScreen(v)
 		if b.system != 0 {
 			b.system.Send(selRelease)
 		}
@@ -2869,11 +2914,16 @@ func (s *surface) delete(v *view, kept bool) {
 		}
 	}
 	if v.headerWrap != 0 {
-		delete(titleWraps, v.headerWrap)
-		v.headerWrap.Send(selRemoveFromSuperview)
+		if !s.leaves(v.headerWrap) {
+			delete(titleWraps, v.headerWrap)
+			v.headerWrap.Send(selRemoveFromSuperview)
+		}
 		v.headerWrap.Send(selRelease)
+		if v.headerItem != 0 {
+			v.headerItem.Send(selRelease)
+		}
 	}
-	if !kept && !s.inGhost(v.native) && !s.inGone(v.native) {
+	if !kept && !s.inGhost(v.native) && !s.leaves(v.native) {
 		v.native.Send(selRemoveFromSuperview)
 	}
 	s.animator.Forget(v.id)
@@ -3054,6 +3104,7 @@ func touchesBegan(self objc.ID, cmd objc.SEL, touches, event objc.ID) {
 	touch := touches.Send(selAnyObject)
 	v.pressFrom = objc.Send[apple.CGPoint](touch, selLocationInView, objc.ID(0))
 	ev := v.pointer(driver.EventPressDown, touch, event)
+	ev.Pointer = touchPointerKind(objc.Send[int](touch, selType))
 	ev.Count = uint32(max(objc.Send[int](touch, sel("tapCount")), 1))
 	// A long press on a text's span is the span's.
 	ev.Index = v.indexAt(objc.Send[apple.CGPoint](touch, selLocationInView, self))
@@ -3168,20 +3219,23 @@ func pressesBegan(self objc.ID, cmd objc.SEL, presses, event objc.ID) {
 			if consumed {
 				return
 			}
-			var name string
+			var name, code string
 			var flags uint
 			if key := press.Send(sel("key")); key != 0 {
 				var ok bool
-				name, ok = keyNames[objc.Send[int](key, sel("keyCode"))]
+				usage := objc.Send[int](key, sel("keyCode"))
+				name, ok = keyNames[usage]
 				if !ok {
 					name = strings.ToLower(apple.GoString(key.Send(sel("charactersIgnoringModifiers"))))
 				}
+				code = driver.USBKeyCode(uint16(usage))
 				flags = objc.Send[uint](key, sel("modifierFlags"))
 			} else if onTV() {
 				name = remoteArrowName(objc.Send[int](press, sel("type")))
 			}
 			if name != "" {
-				id, consumed = app.keyMatcher.Match(apple.KeyNames(name, flags),
+				app.keyLayout.Saw(name)
+				id, consumed = app.keyMatcher.Match(app.keyLayout.ShortcutNames(name, code, apple.Modifiers(flags), true),
 					focus, false, time.Now())
 			}
 		})
@@ -3618,12 +3672,18 @@ func scrolled(self objc.ID, _ objc.SEL, _ objc.ID) {
 	if v.sc != nil && v.hasEdges() {
 		v.followEdges()
 	}
-	if v.sc != nil {
-		v.updateHandle()
-	}
 	v.surface.revisit()
 	v.surface.followLargeTitle(v, offset.Y)
 	v.scrollEvent(driver.EventScroll)
+}
+
+// reviseKeyframes stops or resumes the views' keyframes after reduced motion changed.
+func (s *surface) reviseKeyframes() {
+	for _, v := range s.views {
+		if v != nil && v.viewStyle().Animation.Active() {
+			v.restyleWith(false)
+		}
+	}
 }
 
 // motionReduced uses a test's pinned preference for the renderer too; the system's environment is kept intact for future preference changes.

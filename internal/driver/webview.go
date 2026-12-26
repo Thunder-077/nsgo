@@ -557,7 +557,7 @@ func (p *WebSubresources) ContentRules() string {
 		case host == "*":
 			re = ""
 		case sub:
-			re = `([^/@]*@)?[^/:@]*\.` + regexp.QuoteMeta(suffix) + "[:/]"
+			re = `([^/@]*@)?([^./:@]+\.)+` + regexp.QuoteMeta(suffix) + "[:/]"
 		default:
 			re = `([^/@]*@)?` + regexp.QuoteMeta(host) + "[:/]"
 		}
@@ -745,7 +745,19 @@ func HostCovers(pattern, other string) bool {
 		if inner, ok := strings.CutPrefix(other, "*."); ok && inner == suffix {
 			return true
 		}
-		return strings.HasSuffix(other, "."+suffix)
+		// Every label before the parent domain must be non-empty: WHATWG URL
+		// parsing accepts empty labels ("a..example.com", "..example.com"),
+		// which are not valid subdomains.
+		sub, ok := strings.CutSuffix(other, "."+suffix)
+		if !ok || sub == "" {
+			return false
+		}
+		for label := range strings.SplitSeq(sub, ".") {
+			if label == "" {
+				return false
+			}
+		}
+		return true
 	}
 	return pattern == other
 }
@@ -1010,6 +1022,23 @@ func WebEvaluateAnswer(answer string) (string, error) {
 		return "", errors.New("nsgo: a web view's answer holds no result")
 	}
 	return *a.JSON, nil
+}
+
+// webDialogRunes is how much of a page's message a dialog shows, about what fills one without pushing its buttons off a screen.
+const webDialogRunes, webDialogLines = 1000, 20
+
+// WebDialogText is a page's message as a dialog of the app's shows it, cut short with an ellipsis as browsers do: a page picks its length, and must not hide the buttons.
+func WebDialogText(s string) string {
+	lines, runes := 1, 0
+	for i, r := range s {
+		if r == '\n' {
+			lines++
+		}
+		if runes++; runes > webDialogRunes || lines > webDialogLines {
+			return strings.TrimRight(s[:i], " \t\r\n") + "…"
+		}
+	}
+	return s
 }
 
 // WebMessageScript is the script WebPostMessage runs in the page.

@@ -23,35 +23,51 @@ var htmlTags = map[string]string{"paragraph": "p", "blockquote": "blockquote", "
 
 var htmlMarks = map[string]string{"bold": "strong", "italic": "em", "strike": "s", "code": "code", "underline": "u", "highlight": "mark", "subscript": "sub", "superscript": "sup"}
 
+// writeHTMLInline writes inline content, escape its text.
+func writeHTMLInline(b *strings.Builder, n *Node, escape func(string) string) {
+	marks := withoutScriptLinks(n.Marks)
+	for _, m := range marks {
+		if m.Type.Name == "link" {
+			href, _ := m.Attrs["href"].(string)
+			fmt.Fprintf(b, `<a href="%s"`, html.EscapeString(href))
+			if title, _ := m.Attrs["title"].(string); title != "" {
+				fmt.Fprintf(b, ` title="%s"`, html.EscapeString(title))
+			}
+			b.WriteString(">")
+		} else if tag := htmlMarks[m.Type.Name]; tag != "" {
+			b.WriteString("<" + tag + ">")
+		}
+	}
+	switch {
+	case n.IsText():
+		b.WriteString(escape(n.Text))
+	case n.Type.Name == "hardBreak":
+		b.WriteString("<br>")
+	case n.Type.Name == "inlineImage":
+		fmt.Fprintf(b, `<img src="%s" alt="%s"`, html.EscapeString(n.AttrStr("src")), html.EscapeString(n.AttrStr("alt")))
+		if title := n.AttrStr("title"); title != "" {
+			fmt.Fprintf(b, ` title="%s"`, html.EscapeString(title))
+		}
+		b.WriteString(">")
+	case n.Type.Spec.LeafText != nil:
+		fmt.Fprintf(b, `<span data-type="%s" data-id="%s"`, n.Type.Name, html.EscapeString(n.AttrStr("id")))
+		if label := n.AttrStr("label"); label != "" {
+			fmt.Fprintf(b, ` data-label="%s"`, html.EscapeString(label))
+		}
+		b.WriteString(">" + html.EscapeString(n.Type.Spec.LeafText(n)) + "</span>")
+	}
+	for _, m := range slices.Backward(marks) {
+		if m.Type.Name == "link" {
+			b.WriteString("</a>")
+		} else if tag := htmlMarks[m.Type.Name]; tag != "" {
+			b.WriteString("</" + tag + ">")
+		}
+	}
+}
+
 func writeHTMLNode(b *strings.Builder, n *Node) {
 	if n.IsText() || n.IsInline() {
-		for _, m := range n.Marks {
-			if m.Type.Name == "link" {
-				href, _ := m.Attrs["href"].(string)
-				fmt.Fprintf(b, `<a href="%s"`, html.EscapeString(href))
-				if title, _ := m.Attrs["title"].(string); title != "" {
-					fmt.Fprintf(b, ` title="%s"`, html.EscapeString(title))
-				}
-				b.WriteString(">")
-			} else if tag := htmlMarks[m.Type.Name]; tag != "" {
-				b.WriteString("<" + tag + ">")
-			}
-		}
-		switch {
-		case n.IsText():
-			b.WriteString(html.EscapeString(n.Text))
-		case n.Type.Name == "hardBreak":
-			b.WriteString("<br>")
-		case n.Type.Spec.LeafText != nil:
-			fmt.Fprintf(b, `<span data-type="%s" data-id="%s">%s</span>`, n.Type.Name, html.EscapeString(n.AttrStr("id")), html.EscapeString(n.Type.Spec.LeafText(n)))
-		}
-		for _, m := range slices.Backward(n.Marks) {
-			if m.Type.Name == "link" {
-				b.WriteString("</a>")
-			} else if tag := htmlMarks[m.Type.Name]; tag != "" {
-				b.WriteString("</" + tag + ">")
-			}
-		}
+		writeHTMLInline(b, n, html.EscapeString)
 		return
 	}
 	kids := func() {
@@ -75,6 +91,8 @@ func writeHTMLNode(b *strings.Builder, n *Node) {
 		fmt.Fprintf(b, `<li data-type="taskItem" data-checked="%v">`, n.Attrs["checked"])
 		kids()
 		b.WriteString("</li>")
+	case "details":
+		writeHTMLDetails(b, n)
 	case "table":
 		b.WriteString("<table><tbody>")
 		kids()
@@ -132,7 +150,18 @@ func ParseHTML(s *Schema, source string) (*Node, error) {
 	return doc, nil
 }
 
-type htmlReader struct{ s *Schema }
+type htmlReader struct {
+	s *Schema
+	// escaped says the source went through escapeReferences.
+	escaped bool
+}
+
+func (h *htmlReader) text(s string) string {
+	if h.escaped {
+		return unescapeReferences(s)
+	}
+	return s
+}
 
 func attrOf(n *nethtml.Node, key string) string {
 	for _, a := range n.Attr {
@@ -206,12 +235,16 @@ func (h *htmlReader) block(n *nethtml.Node, marks []*Mark) []*Node {
 	case "blockquote":
 		return []*Node{h.make("blockquote", nil, h.blocks(n, marks)...)}
 	case "pre":
-		text := textOf(n)
+		text := h.text(textOf(n))
 		var kids []*Node
 		if text != "" {
 			kids = []*Node{h.s.Text(strings.TrimSuffix(text, "\n"))}
 		}
 		return []*Node{h.make("codeBlock", nil, kids...)}
+	case "details":
+		if h.s.Nodes["details"] != nil {
+			return []*Node{h.details(n, marks)}
+		}
 	case "hr":
 		return []*Node{h.make("horizontalRule", nil)}
 	case "img":
@@ -325,7 +358,7 @@ func (h *htmlReader) inlineOf(n *nethtml.Node, marks []*Mark) []*Node {
 		if text == "" {
 			return nil
 		}
-		return []*Node{h.s.Text(text, marks...)}
+		return []*Node{h.s.Text(h.text(text), marks...)}
 	}
 	if n.Type != nethtml.ElementNode {
 		return nil
@@ -351,14 +384,28 @@ func (h *htmlReader) inlineOf(n *nethtml.Node, marks []*Mark) []*Node {
 		name = "superscript"
 	case "a":
 		name, attrs = "link", linkAttrs(h.s, attrOf(n, "href"), attrOf(n, "title"))
+	case "span":
+		// A mention, as WriteHTML and Tiptap write it.
+		if t := h.s.Nodes[attrOf(n, "data-type")]; t != nil && t.Spec.LeafText != nil && attrOf(n, "data-id") != "" {
+			attrs := Attrs{"id": attrOf(n, "data-id")}
+			if label := attrOf(n, "data-label"); label != "" {
+				attrs["label"] = label
+			}
+			return []*Node{t.Create(attrs, nil, marks)}
+		}
 	case "br":
 		if t := h.s.Nodes["hardBreak"]; t != nil {
 			return []*Node{t.Create(nil, nil, marks)}
 		}
 		return nil
+	case "img":
+		if t := h.s.Nodes["inlineImage"]; t != nil {
+			return []*Node{t.Create(Attrs{"src": attrOf(n, "src"), "alt": nilIfEmpty(attrOf(n, "alt")), "title": nilIfEmpty(attrOf(n, "title"))}, nil, marks)}
+		}
+		return nil
 	}
 	if t := h.s.Marks[name]; t != nil {
-		marks = t.Create(attrs).AddToSet(marks)
+		marks = addReadMark(t, attrs, marks)
 	}
 	return h.inline(n, marks)
 }

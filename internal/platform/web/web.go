@@ -150,6 +150,7 @@ type surface struct {
 	effectStyled bool
 	// glass manages Liquid Glass via HTML-in-Canvas + WebGL 2 (glass.go).
 	glass            *glassStage
+	measureRoot      js.Value   // hidden contain:strict root isolating DOM text measurements
 	measure          js.Value   // a hidden element text is measured in
 	measureCSS       *cssBox    // its style
 	widths           textWidths // texts measured on a canvas
@@ -178,7 +179,8 @@ type surface struct {
 	pointerLock      webPointerLock
 	press            press
 	touch            fingers
-	covers           []covered // what the modals made inert, oldest first
+	covers           covers // the modals and what they cover (focus.go)
+	retab            bool   // a batch disabled or enabled a view, or moved one into or out of a disabled one
 	history          history
 	pageHead         pageHeadState
 	screen           browserScreen
@@ -192,17 +194,21 @@ type surface struct {
 	// (setAppearance).
 	forced, hosted driver.Appearance
 	clicks         clicks
-	timer          js.Value // the pending long press
-	longPress      js.Func
+	pressing       pressing
 	outside        []*view // views that report presses outside them
 	alerts         []*alert
 	scanner        *codeScanner
 	keys           []driver.KeyBinding // the keymap
 	keyMatcher     driver.KeyMatcher
+	keyLayout      driver.KeyLayout
 	live           js.Value // the region announcements are read from
+	liveTimer      js.Value // clears the live region after announceClearDelay
+	liveClear      js.Func
 	watch          watch
 	env            driver.Environment // as last sent
 	gestures       gestures
+	slops          map[*view]bool // the views with a hit slop
+	slopsMoved     bool           // where the slops go may have changed
 	// canvasImages are the images canvases draw, bounded by count and byte budget, by ImageSource.Key.
 	canvasImages boundedImageCache[*canvasImage]
 	// svgImages caches browser-rendered SVG documents drawn through core.SVG
@@ -269,6 +275,8 @@ type surface struct {
 	unmountFn      js.Func
 	// frameWanted is set while the app waits for a display frame.
 	frameWanted bool
+	// gpuWaitsHeld counts the handlers blocking the event loop on the engine, during which GPU frames complete as they are submitted (holdGPUWaits).
+	gpuWaitsHeld int
 	// canvasRecoveryPending is set when the browser may have discarded its 2D backing buffers.
 	canvasRecoveryPending bool
 	// perf measures the surface when --nsgo-fps or nsgo test -fps asks.
@@ -315,6 +323,7 @@ type view struct {
 	spans spanClasses
 	// unbordered is the border of its parent its element is placed in.
 	unbordered driver.Edges
+	slop       *slop // its hit slop, once it has had one
 	// para is the paragraph style textCSS last set; filled the text its
 	// inner element holds, while plain (no spans or attachments).
 	para   *paragraphStyle
@@ -378,11 +387,14 @@ type view struct {
 	// panActivation decides when a drag on the view becomes its pan.
 	panActivation driver.PanActivation
 	listeners     listeners
-	// A text's selection props, and whether a view is a selection area.
-	selectable driver.Selectable
-	selColor   driver.Color
-	area       bool
-	disabled   bool
+	// A text's selection props, and whether a view is a selection area or
+	// claims touches as the touch responder.
+	selectable     driver.Selectable
+	selColor       driver.Color
+	area           bool
+	touchResponder bool
+	disabled       bool
+	tabOff         bool // a disabled view around it keeps it from being a Tab stop
 	// props are the view's last props; grouped hides its children from
 	// screen readers, and a11yFocus keeps it focusable for them.
 	props     *driver.ViewProps
@@ -397,6 +409,7 @@ type view struct {
 	// keyframes is the keyframe animation the Web Animations in running
 	// play, scaled to keyframeOpacity.
 	keyframes       driver.KeyframeAnimation
+	keyframeGate    driver.KeyframeGate
 	keyframeOpacity float32
 	running         []js.Value
 	animated        driver.AnimatedValues
@@ -481,16 +494,6 @@ func (ls *listeners) release() {
 	*ls = nil
 }
 
-// press is what the pointer last pressed in the page.
-type press struct {
-	active  bool
-	pointer int
-	view    *view        // the pressable view it landed in, if any
-	done    bool         // the pointer went up or the press was canceled
-	cancel  bool         // the press was canceled or held as a long press
-	at      driver.Event // where it went down, and how
-}
-
 // live is the surface Run opened, for nsgo dev -automation's live surface (automation.go).
 var live *surface
 
@@ -535,15 +538,23 @@ func open(app engine.App, opts Options, test *testOpen) *surface {
 	pageStyle(doc, "nsgo-base", baseCSS)
 	s := &surface{doc: doc, host: host, components: opts.Components, unknown: map[string]bool{}, dom: newDOM(), effects: map[*view]bool{}, done: make(chan struct{})}
 	s.animator = driver.NewAnimator(func(e driver.Event) { s.engine.Dispatch(e) })
-	// Inside the host, measured text inherits what drawn text does.
+	// Inside the host, measured text inherits what drawn text does, while a
+	// single contain:strict root isolates measurement layout from the page so
+	// Blink keeps its subtree-only layout fast path.
+	s.measureRoot = doc.Call("createElement", "div")
+	setAttr(s.measureRoot, "aria-hidden", "true")
+	setStyle(s.measureRoot, map[string]string{
+		"position": "absolute", "left": "0", "top": "0", "width": "0", "height": "0",
+		"overflow": "hidden", "visibility": "hidden", "pointer-events": "none", "contain": "strict",
+	})
 	s.measure = doc.Call("createElement", "div")
 	s.measureCSS = newCSSBox(s.measure)
 	s.measureCSS.set(textBase)
 	s.measureCSS.set(map[string]string{
-		"position": "absolute", "visibility": "hidden", "left": "-10000px", "top": "0",
-		"width": "max-content",
+		"position": "absolute", "left": "0", "top": "0", "width": "max-content",
 	})
-	host.Call("appendChild", s.measure)
+	s.measureRoot.Call("appendChild", s.measure)
+	host.Call("appendChild", s.measureRoot)
 	s.parked = doc.Call("createElement", "div")
 	setStyle(s.parked, map[string]string{
 		"position": "absolute", "visibility": "hidden", "left": "-10000px", "top": "0",
@@ -570,6 +581,7 @@ func open(app engine.App, opts Options, test *testOpen) *surface {
 		Size:              s.size(),
 		Environment:       s.env,
 		NetworkWatcher:    networkWatcher{},
+		EnvProbe:          webEnvProbe{s: s},
 		Appearance:        opts.Appearance,
 		// Chrome can hang when a scope cleanup removes an iframe while
 		// the HTML-in-Canvas stage is still in the document (or on the
@@ -1561,7 +1573,8 @@ func (l *textLayout) TextLines() []driver.TextLine {
 }
 
 // lineAt starts a line at byte offset i, its first character's box
-// x, y, w, h, with the metrics of el's font, from a canvas.
+// x, y, w, h, with the metrics of el's font, from a canvas, counting
+// CSS half-leading in Ascender, Descender and the line's vertical Bounds.
 func (s *surface) lineAt(el js.Value, i int, x, y, w, h float64) driver.TextLine {
 	if s.metrics.IsUndefined() || s.metrics.IsNull() {
 		s.metrics = s.doc.Call("createElement", "canvas").Call("getContext", "2d")
@@ -1571,10 +1584,16 @@ func (s *surface) lineAt(el js.Value, i int, x, y, w, h float64) driver.TextLine
 		cs.Get("fontSize").String()+" "+cs.Get("fontFamily").String())
 	capital := s.metrics.Call("measureText", "H")
 	small := s.metrics.Call("measureText", "x")
+	lineY, lineH, asc, desc := lineMetrics(
+		y, h,
+		parseCSSLineHeight(cs.Get("lineHeight").String()),
+		capital.Get("fontBoundingBoxAscent").Float(),
+		capital.Get("fontBoundingBoxDescent").Float(),
+	)
 	return driver.TextLine{Start: i, End: i,
-		Bounds:    driver.Bounds{Origin: driver.Point{X: driver.Points(x), Y: driver.Points(y)}, Size: driver.Size{Width: driver.Points(w), Height: driver.Points(h)}},
-		Ascender:  driver.Points(capital.Get("fontBoundingBoxAscent").Float()),
-		Descender: driver.Points(capital.Get("fontBoundingBoxDescent").Float()),
+		Bounds:    driver.Bounds{Origin: driver.Point{X: driver.Points(x), Y: driver.Points(lineY)}, Size: driver.Size{Width: driver.Points(w), Height: driver.Points(lineH)}},
+		Ascender:  driver.Points(asc),
+		Descender: driver.Points(desc),
 		CapHeight: driver.Points(capital.Get("actualBoundingBoxAscent").Float()),
 		XHeight:   driver.Points(small.Get("actualBoundingBoxAscent").Float()),
 	}
@@ -1793,6 +1812,8 @@ func (s *surface) mount(b *driver.MountBatch) {
 	s.devGeometry.Begin(b.GeometryVersion)
 	defer func() { s.devGeometry.End(); s.reportGeometry() }()
 	defer collectLater()
+	defer s.uncoverFocus()
+	defer s.syncTabIndexes()
 	s.batch++
 	var lb *layoutBatch
 	if b.LayoutAnimation != nil && !s.motionReduced() {
@@ -1925,7 +1946,7 @@ func (s *surface) mount(b *driver.MountBatch) {
 				fn(s, it.Count, *it.Permission())
 			}
 			continue
-		case driver.ItemPickImages, driver.ItemPickFiles, driver.ItemPickDirectories,
+		case driver.ItemPickImages, driver.ItemPickMedia, driver.ItemPickFiles, driver.ItemPickDirectories,
 			driver.ItemPickScreenColor, driver.ItemShare, driver.ItemSaveFile:
 			if fn, ok := webFilePickers.Get(); ok {
 				fn(s, it)
@@ -2059,25 +2080,24 @@ func (s *surface) mount(b *driver.MountBatch) {
 				continue
 			}
 			v.parent = parent
+			s.slopsMoved = s.slopsMoved || len(s.slops) > 0
+			if v.tabOff || v.inDisabledView() {
+				s.retab = true
+			}
 			ref := js.Null()
 			if before := s.view(it.Before); before != nil && before.outer().Get("parentNode").Equal(parent.content) {
 				ref = before.outer()
 			}
-			if el := v.outer(); canMove() && el.Get("isConnected").Bool() && parent.content.Get("isConnected").Bool() {
-				// One step keeps what removing it loses: scroll offsets,
-				// an iframe's page, the focus.
-				parent.content.Call("moveBefore", el, ref)
-			} else {
-				parent.content.Call("insertBefore", el, ref)
+			if el := v.outer(); el.Truthy() {
+				s.placeChild(parent.content, el, ref)
 			}
 			b := driver.Edges{}
-			if parent.content.Equal(parent.el) {
+			if parent.kind != driver.KindScroll {
 				b = parent.border
 			}
 			v.unborder(b)
 			if parent.grouped || v.el.Call("hasAttribute", "aria-hidden").Bool() {
-				hidden := parent.grouped || v.viewProps().ElementsHidden && v.kind != driver.KindInput
-				setAttr(v.el, "aria-hidden", map[bool]string{true: "true"}[hidden])
+				v.hideFromReaders()
 			}
 			// A text's children are its attachments, which copying leaves
 			// out.
@@ -2085,8 +2105,9 @@ func (s *surface) mount(b *driver.MountBatch) {
 			if v.kind == driver.KindModal && !v.presented {
 				v.presented = true
 				s.present(v)
-				s.cover(v)
+				s.covers.modals = append(s.covers.modals, v)
 			}
+			s.covers.stale = true
 			s.appear(v, lb, it.Parent)
 			if v.framed && v.el.Get("isConnected").Bool() {
 				// Kept content can move between scroll views without a new drawing, and a new subtree's canvases drew before it reached the page. A subtree still being assembled waits for its root's insert, so each canvas is checked once.
@@ -2096,6 +2117,7 @@ func (s *surface) mount(b *driver.MountBatch) {
 			}
 			s.markGlassDirty()
 		case driver.ItemRemove:
+			s.covers.stale = true
 			v.parent = nil
 			if el := v.outer(); canMove() && el.Get("isConnected").Bool() {
 				// Parked, not taken out of the page, so its scroll offsets and
@@ -2107,6 +2129,7 @@ func (s *surface) mount(b *driver.MountBatch) {
 			s.markGlassDirty()
 		case driver.ItemDelete:
 			// Forgotten first, so events its removal fires are not sent.
+			s.covers.stale = true
 			v.parent = nil
 			s.views[it.ID] = nil
 			s.removeGlassView(v)
@@ -2120,12 +2143,13 @@ func (s *surface) mount(b *driver.MountBatch) {
 			v.stopTransformRaster()
 			delete(s.slicedCanvases, v)
 			delete(s.stickyBound, v)
+			delete(s.slops, v)
 			s.dom.forget(it.ID)
 			if v.kind == driver.KindModal {
 				if v.cancelAnim != nil {
 					v.cancelAnim()
 				}
-				defer s.uncover(v) // once the batch is in
+				s.covers.modals = slices.DeleteFunc(s.covers.modals, func(m *view) bool { return m == v })
 				id := v.id
 				defer s.engine.Dispatch(driver.Event{Kind: driver.EventModalDismissed, ID: id})
 			}
@@ -2143,6 +2167,7 @@ func (s *surface) mount(b *driver.MountBatch) {
 				s.drag = nil
 			}
 			if v.sc != nil {
+				s.dropEase(v)
 				s.dropGlide(v)
 			}
 			if !vanishing { // a fading element keeps its rules until it is gone (vanish)
@@ -2187,11 +2212,12 @@ func (s *surface) mount(b *driver.MountBatch) {
 			s.match(v, s.view(it.Before), lb)
 		case driver.ItemFrame:
 			v.frame = it.Frame
+			s.slopsMoved = s.slopsMoved || len(s.slops) > 0
 			switch {
 			case v.track.Truthy():
 				s.dom.flush()
 				s.placeTrack(v)
-			case s.dom.ok && lb == nil && it.Transition() == nil && v.layoutMotion == nil:
+			case s.dom.ok && lb == nil && it.Transition() == nil && v.layoutMotion == nil && !v.layoutAnim.Truthy():
 				s.dom.frame(opFrame, v.id, it.Frame, v.placed, !v.placedOK)
 				v.placed, v.placedOK = it.Frame, true
 			default:
@@ -2234,6 +2260,7 @@ func (s *surface) mount(b *driver.MountBatch) {
 		case driver.ItemViewStyle:
 			prev := *v.viewStyle()
 			v.style = it.ViewStyle
+			s.covers.stale = s.covers.stale || prev.Hidden != it.ViewStyle.Hidden
 			s.updateStyleTransition(v, prev)
 			v.styled = true
 			s.setViewStyle(v, it.ViewStyle)
@@ -2375,10 +2402,21 @@ func (s *surface) mount(b *driver.MountBatch) {
 		case driver.ItemAccessibilityFocus:
 			v.focusAccessibilityNode(it.Value)
 		case driver.ItemViewProps:
+			if v.viewProps().Disabled != it.ViewProps.Disabled {
+				s.retab = true
+			}
 			v.disabled = it.ViewProps.Disabled
+			passive := v.viewProps().TouchPassive
 			v.props = it.ViewProps
+			if passive != it.ViewProps.TouchPassive {
+				s.setFeel(v)
+			}
 			s.setDocumentProps(v, it.ViewProps)
+			wasGrouped := v.grouped
 			setViewProps(v, it.ViewProps)
+			if v.grouped != wasGrouped {
+				s.groupChildren(v)
+			}
 			s.setPointer(v, it.ViewProps)
 			if v.input != nil {
 				v.input.props = it.ViewProps
@@ -2392,21 +2430,25 @@ func (s *surface) mount(b *driver.MountBatch) {
 		case driver.ItemScrollConfig:
 			if v.kind == driver.KindScroll {
 				s.configureScroll(v, it.Scroll())
+				s.slopsMoved = s.slopsMoved || len(s.slops) > 0
 			}
 		case driver.ItemScrollContent:
 			v.scroll = it.Size
 			v.placeContent()
+			s.slopsMoved = s.slopsMoved || len(s.slops) > 0
 			for _, c := range v.sc.tracks {
 				s.placeTrack(c)
 			}
 		case driver.ItemFocus:
 			s.dom.flush()
+			s.coverViews()
 			if v.kind == driver.KindInput {
 				v.inner.Call("focus")
 			} else if v.viewProps().FocusStop(v.events) {
 				v.el.Call("focus")
 			}
 		case driver.ItemBlur:
+			s.coverViews()
 			if v.kind == driver.KindInput {
 				v.inner.Call("blur")
 			} else {
@@ -2415,6 +2457,7 @@ func (s *surface) mount(b *driver.MountBatch) {
 		}
 	}
 	s.dom.flush()
+	s.placeSlops()
 	if s.selectedArea != nil {
 		s.selectionChanged()
 	}
@@ -2462,14 +2505,13 @@ func (s *surface) RequestFrame() {
 	s.startTicking()
 }
 
-// SubmitGPU executes an off-commit GPUFrame directly on the target KindGPU view without triggering a UI view-tree commit.
+// SubmitGPU executes an off-commit GPUFrame directly on the target KindGPU view without triggering a UI view-tree commit. The view completes the frame (gpu.FrameFence) once the GPU has finished it; a frame no view takes completes at once.
 func (s *surface) SubmitGPU(frame driver.GPUFrame) {
-	// The frame's data is copied into WebGPU's or WebGL's queue as it is submitted, so its sender may reuse that memory now (gpu.FrameFence), whether or not a view took it.
-	if frame.OnComplete != nil {
-		defer frame.OnComplete()
-	}
 	v := s.view(frame.ViewID)
 	if v == nil || v.gpu == nil {
+		if frame.OnComplete != nil {
+			frame.OnComplete()
+		}
 		return
 	}
 	v.gpu.submit(frame)
@@ -2579,7 +2621,7 @@ func (s *surface) setViewStyle(v *view, vs *driver.ViewStyle) {
 			}
 		}
 		if v.kind != driver.KindScroll {
-			kids := v.el.Get("children")
+			kids := v.content.Get("children")
 			for i := range kids.Length() {
 				el := kids.Index(i)
 				if kid := s.viewOf(el); kid != nil {
@@ -2593,6 +2635,8 @@ func (s *surface) setViewStyle(v *view, vs *driver.ViewStyle) {
 	s.syncGlassView(v)
 	s.setLook(v)
 	s.setFeel(v)
+	v.clipSlop()
+	s.slopsMoved = s.slopsMoved || v.slop != nil
 	s.setKeyframes(v, vs.Animation)
 	s.followTransform(v, false)
 	if len(s.slicedCanvases) > 0 {
@@ -2604,6 +2648,11 @@ func (s *surface) setViewStyle(v *view, vs *driver.ViewStyle) {
 func (s *surface) setLook(v *view) {
 	c := s.css[:0]
 	vs := v.viewStyle()
+	if vs.Transition.Duration > 0 && s.motionReduced() {
+		still := *vs
+		still.Transition = driver.Transition{}
+		vs = &still
+	}
 	viewCSS(&c, vs, v.size, v.kind, v.glassActive, s.shownDark())
 	s.setClass(v.el, &v.look, c)
 	s.css = c
@@ -2698,7 +2747,7 @@ func (v *view) feelCSSWith(c cssText, s *surface) cssText {
 	if v.kind != driver.KindInput {
 		c.add("touch-action", v.touchAction())
 		switch {
-		case v.pressable() || v.hasGestures() || !v.area && v.events.Has(driver.EventTouch):
+		case v.touchResponder || v.pressable() || v.hasGestures() || !v.area && v.events.Has(driver.EventTouch):
 			c.add("user-select", "none")
 			c.add("-webkit-user-select", "none")
 			c.add("-webkit-touch-callout", "none")
@@ -2885,6 +2934,9 @@ var roles = map[driver.Role]string{
 	driver.RoleColumnHeader: "columnheader",
 	driver.RoleRowHeader:    "rowheader",
 	driver.RoleCell:         "cell",
+	driver.RoleTabPanel:     "tabpanel",
+	driver.RoleList:         "list",
+	driver.RoleListItem:     "listitem",
 
 	driver.RoleListbox:          "listbox",
 	driver.RoleOption:           "option",
@@ -2909,7 +2961,7 @@ var liveRegions = [...]string{driver.LiveRegionPolite: "polite", driver.LiveRegi
 var orientations = [...]string{driver.AccessibilityHorizontal: "horizontal", driver.AccessibilityVertical: "vertical"}
 
 // actionKeys are the keys that perform a focused view's standard actions,
-// as ARIA's sliders and dialogs take them.
+// as ARIA's sliders and dialogs take them, without Control, Alt or Meta, whose shortcuts are the browser's and the app's.
 var actionKeys = map[string]string{
 	"ArrowUp": driver.ActionIncrement, "ArrowRight": driver.ActionIncrement,
 	"ArrowDown": driver.ActionDecrement, "ArrowLeft": driver.ActionDecrement,
@@ -2953,7 +3005,7 @@ func setViewProps(v *view, p *driver.ViewProps) {
 	}
 	checked := flag(p.Checked)
 	switch p.Role {
-	case driver.RoleCheckbox, driver.RoleSwitch, driver.RoleRadio:
+	case driver.RoleCheckbox, driver.RoleSwitch, driver.RoleRadio, driver.RoleMenuItemCheckbox, driver.RoleMenuItemRadio:
 		checked = strconv.FormatBool(p.Checked)
 		if p.Indeterminate {
 			checked = "mixed"
@@ -3026,29 +3078,52 @@ func setViewProps(v *view, p *driver.ViewProps) {
 		atomic = "true"
 	}
 	setAttr(el, "aria-atomic", atomic)
-	setAttr(el, "aria-hidden", flag(p.ElementsHidden))
+	if v.kind == driver.KindInput {
+		setAttr(el, "aria-hidden", flag(p.ElementsHidden))
+	} else {
+		v.hideFromReaders()
+	}
 	setAttr(el, "data-testid", p.TestID)
 	v.el.Get("style").Set("colorScheme", colorSchemes[p.Appearance])
-	if grouped != v.grouped {
-		// A group's children are read through its label alone.
-		v.grouped = grouped
-		for c := v.content.Get("firstElementChild"); c.Truthy(); c = c.Get("nextElementSibling") {
-			setAttr(c, "aria-hidden", flag(grouped))
-		}
-	}
+	v.grouped = grouped
 	v.setTabIndex()
 }
 
+// hideFromReaders hides v's element from screen readers while its parent groups its children, which are read through the group's label alone, or v hides itself.
+func (v *view) hideFromReaders() {
+	hidden := v.parent != nil && v.parent.grouped || v.kind != driver.KindInput && v.viewProps().ElementsHidden
+	setAttr(v.el, "aria-hidden", map[bool]string{true: "true"}[hidden])
+}
+
+// groupChildren follows a change of whether v groups its children. An element of v's own that says nothing about itself, such as a page's frame, follows the group too.
+func (s *surface) groupChildren(v *view) {
+	for c := v.content.Get("firstElementChild"); c.Truthy(); c = c.Get("nextElementSibling") {
+		kid := s.viewOf(c)
+		if in := c.Get("firstElementChild"); kid == nil && in.Truthy() {
+			if stuck := s.viewOf(in); stuck != nil && stuck.outer().Equal(c) {
+				kid = stuck // in its sticky track
+			}
+		}
+		if kid != nil {
+			kid.hideFromReaders()
+		} else if v.grouped && !c.Call("hasAttribute", "aria-hidden").Bool() {
+			setAttr(c, "aria-hidden", "true")
+			c.Set("nsgoGrouped", true)
+		} else if !v.grouped && c.Get("nsgoGrouped").Truthy() {
+			setAttr(c, "aria-hidden", "")
+			c.Set("nsgoGrouped", false)
+		}
+	}
+}
+
 // pointerCSS gives pointer events and hit slop their CSS: none takes the
-// subtree out, box-none the view alone, box-only its children; a slop is
-// a pseudo-element around the view, whose events are the view's.
+// subtree out, box-none the view alone, its own text with it, box-only its children.
 const pointerCSS = `.nsgo-pe-none, .nsgo-pe-none * { pointer-events: none !important; }
 .nsgo-op-zero, .nsgo-op-zero * { pointer-events: none !important; }
 .nsgo-pe-box-none { pointer-events: none; }
 :where(.nsgo-pe-box-none > *) { pointer-events: auto; }
-.nsgo-pe-box-only * { pointer-events: none !important; }
-.nsgo-slop::before { content: ""; position: absolute; top: var(--nsgo-slop-top); right: var(--nsgo-slop-right);
-  bottom: var(--nsgo-slop-bottom); left: var(--nsgo-slop-left); }`
+.nsgo-pe-box-none > .nsgo-text { pointer-events: none; }
+.nsgo-pe-box-only * { pointer-events: none !important; }`
 
 // setZeroOpacityPointer disables pointer hit-testing for views at Opacity <= 0
 // so the web matches native backends' transparent pass-through rule.
@@ -3075,9 +3150,9 @@ var pointerClasses = map[driver.PointerEvents]string{
 // setPointer applies v's pointer events and hit slop. The browser finds
 // children outside their parent itself, so no area is needed.
 func (s *surface) setPointer(v *view, p *driver.ViewProps) {
-	slop := p.HitSlop != (driver.Edges{})
+	s.setSlop(v, p.HitSlop)
 	if !s.pointerCSS {
-		if p.PointerEvents == driver.PointerEventsAuto && !slop {
+		if p.PointerEvents == driver.PointerEventsAuto {
 			return
 		}
 		s.pointerCSS = true
@@ -3087,11 +3162,29 @@ func (s *surface) setPointer(v *view, p *driver.ViewProps) {
 	for pe, name := range pointerClasses {
 		classes.Call("toggle", name, pe == p.PointerEvents)
 	}
-	classes.Call("toggle", "nsgo-slop", slop)
-	if slop {
-		px := func(p driver.Points) string { return strconv.FormatFloat(float64(-p), 'f', -1, 32) + "px" }
-		v.css().set(map[string]string{"--nsgo-slop-top": px(p.HitSlop.Top), "--nsgo-slop-right": px(p.HitSlop.Right),
-			"--nsgo-slop-bottom": px(p.HitSlop.Bottom), "--nsgo-slop-left": px(p.HitSlop.Left)})
+}
+
+// inDisabledView reports whether a view around v is disabled.
+func (v *view) inDisabledView() bool {
+	for p := v.parent; p != nil; p = p.parent {
+		if p.disabled {
+			return true
+		}
+	}
+	return false
+}
+
+// syncTabIndexes takes the controls in the views a batch disabled out of the Tab order, and puts those in the ones it enabled back.
+func (s *surface) syncTabIndexes() {
+	if !s.retab {
+		return
+	}
+	s.retab = false
+	for _, v := range s.views {
+		if v == nil || v.tabOff == v.inDisabledView() {
+			continue
+		}
+		v.setTabIndex()
 	}
 }
 
@@ -3099,10 +3192,21 @@ func (s *surface) setPointer(v *view, p *driver.ViewProps) {
 // Tab stops, and a view the screen reader was moved to focusable.
 func (v *view) setTabIndex() {
 	if v.kind == driver.KindInput {
+		off := v.inDisabledView()
+		if off == v.tabOff {
+			return
+		}
+		v.tabOff = off
+		setAttr(v.inner, "tabindex", map[bool]string{true: "-1"}[off])
+		if off && v.inner.Equal(v.el.Get("ownerDocument").Get("activeElement")) {
+			v.inner.Call("blur")
+		}
 		return
 	}
+	v.tabOff = v.inDisabledView()
 	tabIndex := ""
 	switch {
+	case v.tabOff:
 	case v.viewProps().ElementsHidden || v.viewProps().Disabled:
 	case (v.pressable() || v.viewProps().Focusable) && !v.viewProps().NoFocus || v.events.Has(driver.EventAccessibilityAction) && v.hasKeyAction():
 		tabIndex = "0"
@@ -3181,20 +3285,29 @@ func (s *surface) setEvents(v *view, m driver.EventMask) {
 	v.setTabIndex()
 	if !v.hover && (m.Has(driver.EventMouseEnter) || m.Has(driver.EventMouseLeave)) {
 		v.hover = true
-		v.listeners.on(v.el, "pointerenter", func(e js.Value) { s.send(v, s.mouseEvent(v, driver.EventMouseEnter, e)) })
-		v.listeners.on(v.el, "pointerleave", func(e js.Value) { s.send(v, s.mouseEvent(v, driver.EventMouseLeave, e)) })
+		// Touches never hover; a pen over a tablet does, as the mouse.
+		for name, kind := range map[string]driver.EventKind{"pointerenter": driver.EventMouseEnter, "pointerleave": driver.EventMouseLeave} {
+			v.listeners.on(v.el, name, func(e js.Value) {
+				if hovers(e) {
+					s.send(v, s.mouseEvent(v, kind, e))
+				}
+			})
+		}
 	}
 	// Moves bubble, so each view under the pointer hears them, innermost
-	// first. Touches never hover; a pen over a tablet does, as the mouse.
+	// first.
 	if !v.moves && m.Has(driver.EventMouseMove) {
 		v.moves = true
 		v.listeners.on(v.el, "pointermove", func(e js.Value) {
-			if k := e.Get("pointerType").String(); (k == "mouse" || k == "pen") && v.events.Has(driver.EventMouseMove) {
+			if hovers(e) && v.events.Has(driver.EventMouseMove) {
 				s.send(v, s.mouseEvent(v, driver.EventMouseMove, e))
 			}
 		})
 	}
 }
+
+// hovers reports whether pointer event e's device hovers.
+func hovers(e js.Value) bool { return e.Get("pointerType").String() != "touch" }
 
 // listenModifiers follows the mouse over the host and reports a modifier
 // key pressed or released while it rests as a mouse move to where it is
@@ -3234,7 +3347,14 @@ func (s *surface) listenModifiers(ls *listeners) {
 	}
 	ls.on(s.doc, "keydown", changed)
 	ls.on(s.doc, "keyup", changed)
-	ls.on(s.doc, "selectionchange", func(js.Value) { s.selectionChanged() })
+	ls.on(s.doc, "selectionchange", func(js.Value) {
+		s.selectionChanged()
+		if v := s.fieldOf(s.doc.Get("activeElement")); v != nil && !v.input.inserting {
+			s.fieldSelection(v)
+			s.caretMoved(v)
+		}
+	})
+	ls.on(s.doc, "selectstart", s.selectStart)
 	ls.on(s.host, "mousedown", func(e js.Value) {
 		s.mouseButtonDown(e)
 		s.pressAux(e)
@@ -3358,7 +3478,7 @@ func (s *surface) mouseButtonDown(e js.Value) {
 	defer s.perfWork(false)()
 	s.keyMatcher.Reset()
 	btn := domMouseButton(e.Get("button").Int())
-	if btn == driver.MouseButtonNone || s.engine == nil {
+	if btn == driver.MouseButtonNone || s.engine == nil || s.pressing.finger {
 		return
 	}
 	s.engine.InputModality(driver.ModalityPointer)
@@ -3434,7 +3554,7 @@ func (s *surface) mouseButtonUp(e js.Value) {
 		})
 		return
 	}
-	if v := s.mouseViewFor(e.Get("target")); v != nil {
+	if v := s.mouseViewFor(e.Get("target")); v != nil && !s.pressing.finger {
 		ev := s.pointerAt(v, driver.EventMouseUp, x, y, e)
 		ev.ID, ev.Button, ev.Count = v.id, btn, clicks
 		s.engine.Dispatch(ev)
@@ -3507,13 +3627,6 @@ func (s *surface) pagePoint(v *view, x, y float64) driver.Point {
 	}
 	px, py := clientPoint(root, x, y)
 	return driver.Point{X: driver.Points(px - root.Get("clientLeft").Float()), Y: driver.Points(py - root.Get("clientTop").Float())}
-}
-
-// pressed sends kind about the press in progress, with where it began.
-func (s *surface) pressed(v *view, kind driver.EventKind) {
-	ev := s.press.at
-	ev.Kind = kind
-	s.send(v, ev)
 }
 
 // windowCommand carries out what a page can of a window's commands: full
@@ -3646,11 +3759,7 @@ func (s *surface) closeResources() {
 		s.deadlineFn = js.Func{}
 	}
 	s.sharedBackdrop = js.Undefined()
-	s.stopLongPress()
-	if !s.longPress.IsUndefined() {
-		s.longPress.Release()
-		s.longPress = js.Func{}
-	}
+	s.closePresses()
 	if s.scrollTimer.Truthy() && js.Global().Get("clearTimeout").Type() == js.TypeFunction {
 		js.Global().Call("clearTimeout", s.scrollTimer)
 		s.scrollTimer = js.Undefined()
@@ -3729,14 +3838,12 @@ func (s *surface) closeResources() {
 		}
 	}
 	s.ghosts = nil
-	for _, c := range s.covers {
-		for _, el := range c.inert {
-			if el.Truthy() {
-				el.Set("inert", false)
-			}
+	for _, el := range s.covers.inert {
+		if el.Truthy() {
+			el.Set("inert", false)
 		}
 	}
-	s.covers = nil
+	s.covers = covers{}
 	if s.canvasGL != nil {
 		s.canvasGL.release()
 		s.canvasGL = nil
@@ -3752,10 +3859,22 @@ func (s *surface) closeResources() {
 		s.measure.Call("remove")
 	}
 	s.measure = js.Undefined()
+	if s.measureRoot.Truthy() && s.measureRoot.Get("remove").Type() == js.TypeFunction {
+		s.measureRoot.Call("remove")
+	}
+	s.measureRoot = js.Undefined()
 	if s.parked.Truthy() && s.parked.Get("remove").Type() == js.TypeFunction {
 		s.parked.Call("remove")
 	}
 	s.parked = js.Undefined()
+	if s.liveTimer.Truthy() {
+		js.Global().Call("clearTimeout", s.liveTimer)
+		s.liveTimer = js.Undefined()
+	}
+	if !s.liveClear.IsUndefined() {
+		s.liveClear.Release()
+		s.liveClear = js.Func{}
+	}
 	if s.live.Truthy() && s.live.Get("remove").Type() == js.TypeFunction {
 		s.live.Call("remove")
 	}
@@ -3768,6 +3887,7 @@ func (s *surface) releaseView(v *view) {
 	if v.sc != nil {
 		v.sc.stopRaster()
 		v.sc.stopZoom()
+		s.dropEase(v)
 		s.dropGlide(v)
 	}
 	if v.bar != nil {
@@ -3878,6 +3998,99 @@ func canMove() bool {
 	return canMoveVal
 }
 
+// placeChild puts child before ref in host. Moving an already-connected view
+// uses atomic Element.moveBefore when supported and within the same root so
+// iframes do not reload and focus, scroll offsets and animations stay intact.
+// Without moveBefore, a same-parent restack preserves focus first and
+// otherwise spares an iframe inside child by moving its siblings around it
+// when none of those siblings hold focus or an iframe.
+func (s *surface) placeChild(host, child, ref js.Value) {
+	if !ref.Truthy() {
+		ref = js.Null()
+	}
+	sameParent := child.Get("parentNode").Equal(host)
+	if sameParent && (child.Equal(ref) || child.Get("nextSibling").Equal(ref)) {
+		return
+	}
+	if canMove() && host.Get("moveBefore").Type() == js.TypeFunction &&
+		child.Get("isConnected").Bool() && host.Get("isConnected").Bool() &&
+		sameRootNode(child, host) {
+		host.Call("moveBefore", child, ref)
+		return
+	}
+	if !sameParent {
+		host.Call("insertBefore", child, ref)
+		return
+	}
+	var active js.Value
+	if s.doc.Truthy() {
+		active = s.doc.Get("activeElement")
+	}
+	body := js.Null()
+	if s.doc.Truthy() {
+		body = s.doc.Get("body")
+	}
+	hasFocus := func(el js.Value) bool {
+		return active.Truthy() && !active.Equal(body) && el.Get("contains").Type() == js.TypeFunction && el.Call("contains", active).Bool()
+	}
+	hasFrame := func(el js.Value) bool {
+		if el.Get("tagName").String() == "IFRAME" {
+			return true
+		}
+		return el.Get("querySelector").Type() == js.TypeFunction && el.Call("querySelector", "iframe").Truthy()
+	}
+	keepFocus := hasFocus(child)
+	keepFrame := !keepFocus && hasFrame(child)
+	if !keepFocus && !keepFrame {
+		host.Call("insertBefore", child, ref)
+		return
+	}
+	forward := ref.IsNull()
+	if !forward {
+		for n := child.Get("nextSibling"); n.Truthy(); n = n.Get("nextSibling") {
+			if n.Equal(ref) {
+				forward = true
+				break
+			}
+		}
+	}
+	var moved []js.Value
+	if forward {
+		for n := child.Get("nextSibling"); n.Truthy() && !n.Equal(ref); n = n.Get("nextSibling") {
+			moved = append(moved, n)
+		}
+	} else {
+		for n := ref; n.Truthy() && !n.Equal(child); n = n.Get("nextSibling") {
+			moved = append(moved, n)
+		}
+	}
+	if keepFrame {
+		for _, n := range moved {
+			if hasFocus(n) || hasFrame(n) {
+				host.Call("insertBefore", child, ref)
+				return
+			}
+		}
+	}
+	if forward {
+		for _, n := range moved {
+			host.Call("insertBefore", n, child)
+		}
+	} else {
+		anchor := child.Get("nextSibling")
+		for _, n := range moved {
+			host.Call("insertBefore", n, anchor)
+		}
+	}
+}
+
+func sameRootNode(a, b js.Value) bool {
+	if a.Get("getRootNode").Type() != js.TypeFunction || b.Get("getRootNode").Type() != js.TypeFunction {
+		return true
+	}
+	return a.Call("getRootNode").Equal(b.Call("getRootNode"))
+}
+
 // ignore is a promise rejection handler doing nothing.
 var ignore = js.FuncOf(func(js.Value, []js.Value) any { return nil })
 
@@ -3905,11 +4118,7 @@ func (s *surface) listen() {
 			s.handleAudioGesture(e)
 		})
 	}
-	ls.on(s.host, "pointerdown", s.pointerDown)
-	ls.on(s.host, "pointerup", s.pointerUp)
-	ls.on(s.host, "pointercancel", s.pointerUp)
-	ls.on(s.doc, "pointermove", s.pointerMove)
-	ls.on(s.host, "click", s.click)
+	s.listenPresses(ls)
 	ls.on(s.host, "keydown", s.keyDown)
 	ls.on(s.host, "contextmenu", s.contextMenu)
 	ls.on(s.doc, "copy", s.copySelection)
@@ -3925,7 +4134,7 @@ func (s *surface) listen() {
 	s.listenViewDrags(ls)
 	// Captured, so shortcuts come before what has focus.
 	ls.add(s.doc, "keydown", true, func(e js.Value) {
-		if !s.watch.hardwareKeyboard && isHardwareKeyDown(e.Get("key").String(), e.Get("code").String(), e.Get("isComposing").Bool(), s.env.KeyboardHeight) {
+		if !s.watch.hardwareKeyboard && isHardwareKeyDown(e.Get("key").String(), e.Get("code").String(), composingKey(e), s.env.KeyboardHeight) {
 			s.watch.hardwareKeyboard = true
 			s.updateEnv()
 		}
@@ -3962,14 +4171,6 @@ func (s *surface) listen() {
 		}
 		s.pressOutside(e)
 	})
-	s.longPress = js.FuncOf(func(js.Value, []js.Value) any {
-		s.timer = js.Undefined()
-		if p := &s.press; p.view != nil && !p.done {
-			p.cancel = true
-			s.pressed(p.view, driver.EventLongPress)
-		}
-		return nil
-	})
 }
 
 // target returns the view that takes a press on el: the nearest text
@@ -3998,14 +4199,18 @@ func (s *surface) viewOf(el js.Value) *view {
 // textIndex returns the byte offset of the character of text view v at
 // e's pointer, or -1 when e is not on a span.
 func (s *surface) textIndex(v *view, e js.Value) int {
-	sp := e.Get("target").Call("closest", "[data-start]")
+	return s.textIndexAt(v, e.Get("target"), e.Get("clientX").Float(), e.Get("clientY").Float())
+}
+
+// textIndexAt is textIndex for client point x, y, on element el.
+func (s *surface) textIndexAt(v *view, el js.Value, x, y float64) int {
+	sp := el.Call("closest", "[data-start]")
 	if v.kind != driver.KindText || !sp.Truthy() || !v.inner.Call("contains", sp).Bool() {
 		return -1
 	}
 	start, _ := strconv.Atoi(sp.Call("getAttribute", "data-start").String())
 	node := sp.Get("firstChild")
 	text := sp.Get("textContent").String()
-	x, y := e.Get("clientX").Float(), e.Get("clientY").Float()
 	// The caret nearest the pointer is before or after the character.
 	var off js.Value
 	switch {
@@ -4043,157 +4248,6 @@ func (s *surface) textIndex(v *view, e js.Value) int {
 	return start
 }
 
-func (s *surface) stopLongPress() {
-	if s.timer.Truthy() {
-		js.Global().Call("clearTimeout", s.timer)
-		s.timer = js.Undefined()
-	}
-}
-
-func (s *surface) pointerDown(e js.Value) {
-	defer s.perfWork(false)()
-	s.stopLongPress()
-	if s.documentLink(e.Get("target")) != nil && browserLinkClick(e) {
-		s.press = press{}
-		return
-	}
-	if e.Get("button").Int() != 0 {
-		s.press = press{}
-		return
-	}
-	s.press = press{active: true, pointer: e.Get("pointerId").Int()}
-	el := e.Get("target")
-	v := s.target(el)
-	if v == nil {
-		return
-	}
-	if v.kind == driver.KindInput {
-		// The field's padding focuses it, as an input's own would.
-		if !el.Equal(v.inner) {
-			e.Call("preventDefault")
-			v.inner.Call("focus")
-		}
-		return
-	}
-	s.press.view = v
-	s.press.at = s.pointer(v, driver.EventPressDown, e)
-	s.press.at.Count = uint32(s.clicks.down(s.press.at.Page, v))
-	// A long press on a text's span is the span's.
-	s.press.at.Index = s.textIndex(v, e)
-	s.pressed(v, driver.EventPressDown)
-	if v.events.Has(driver.EventLongPress) {
-		delay := longPressDelay
-		if d := v.viewProps().DelayLongPress; d > 0 {
-			delay = int(d.Milliseconds())
-		}
-		s.timer = js.Global().Call("setTimeout", s.longPress, delay)
-	}
-}
-
-func (s *surface) pointerUp(e js.Value) {
-	defer s.perfWork(false)()
-	p := &s.press
-	if p.view == nil || p.done || e.Get("pointerId").Int() != p.pointer {
-		return
-	}
-	s.stopLongPress()
-	p.done = true
-	if e.Get("type").String() == "pointercancel" {
-		p.cancel = true
-	}
-	s.pressed(p.view, driver.EventPressUp)
-}
-
-// pointerMove cancels a press, and its pending long press, once the pointer has moved beyond the same eight-point slop the headless and native gesture models use. Listening on the document keeps a drag that leaves the original element from pressing it when it comes back for pointerup/click.
-func (s *surface) pointerMove(e js.Value) {
-	defer s.perfWork(false)()
-	if s.pointerLock.active != nil {
-		return
-	}
-	p := &s.press
-	if !p.active || p.done || p.cancel || p.view == nil || e.Get("pointerId").Int() != p.pointer {
-		return
-	}
-	at := s.pointer(p.view, driver.EventPressDown, e).Page
-	dx, dy := float64(at.X-p.at.Page.X), float64(at.Y-p.at.Page.Y)
-	if math.Hypot(dx, dy) <= 8 {
-		return
-	}
-	s.stopLongPress()
-	p.cancel = true
-	s.pressed(p.view, driver.EventPressUp)
-	p.done = true
-}
-
-// click completes a press. Clicks also come from assistive technology,
-// without a pointer.
-func (s *surface) click(e js.Value) {
-	defer s.perfWork(false)()
-	p := s.press
-	s.press = press{}
-	if link := s.documentLink(e.Get("target")); link != nil {
-		if link.disabled {
-			e.Call("preventDefault")
-			return
-		}
-		if browserLinkClick(e) {
-			return
-		}
-		e.Call("preventDefault")
-	}
-	if s.canvasNodePress(e.Get("target")) {
-		return
-	}
-	v := s.target(e.Get("target"))
-	if v == nil || v.kind == driver.KindInput {
-		return
-	}
-	// A pointer's click counts only on the view it went down in.
-	if p.active && (p.view != v || p.cancel) {
-		return
-	}
-	ev := driver.Event{Kind: driver.EventPress}
-	if p.active {
-		ev = p.at
-		ev.Kind = driver.EventPress
-	}
-	ev.Index = s.textIndex(v, e)
-	s.send(v, ev)
-}
-
-// setOutside adds v to the views that report presses outside them, or
-// takes it out.
-func (s *surface) setOutside(v *view, on bool) {
-	i := slices.Index(s.outside, v)
-	switch {
-	case on && i < 0:
-		s.outside = append(s.outside, v)
-	case !on && i >= 0:
-		s.outside = slices.Delete(s.outside, i, i+1)
-	}
-}
-
-// pressOutside reports a press in the root view to each view it lands
-// outside of, before anything handles the press.
-func (s *surface) pressOutside(e js.Value) {
-	target := e.Get("target")
-	if len(s.outside) == 0 || s.root == nil || !s.root.el.Call("contains", target).Bool() {
-		return
-	}
-	r := s.host.Call("getBoundingClientRect")
-	at := driver.Point{
-		X: driver.Points(e.Get("clientX").Float() - r.Get("left").Float() - s.host.Get("clientLeft").Float()),
-		Y: driver.Points(e.Get("clientY").Float() - r.Get("top").Float() - s.host.Get("clientTop").Float()),
-	}
-	// The engine handles the events after this returns, so the views
-	// reporting cannot change meanwhile.
-	for _, v := range s.outside {
-		if v.el.Get("isConnected").Bool() && !v.el.Call("contains", target).Bool() {
-			s.send(v, driver.Event{Kind: driver.EventPressOutside, Point: at})
-		}
-	}
-}
-
 // escape cancels the topmost alert, or clears a text selection, or reports back unless an element that edits, other than an input's field, takes Escape: Escape goes back from a field, as on the other platforms. It also gives Select All to text selections.
 func (s *surface) escape(e js.Value) {
 	if !s.owns() {
@@ -4202,7 +4256,7 @@ func (s *surface) escape(e js.Value) {
 	if len(s.alerts) == 0 && s.selectKey(e) {
 		return
 	}
-	if e.Get("key").String() != "Escape" || e.Get("isComposing").Bool() || e.Get("defaultPrevented").Bool() {
+	if e.Get("key").String() != "Escape" || composingKey(e) || e.Get("defaultPrevented").Bool() {
 		return
 	}
 	if s.scanner != nil {
@@ -4318,7 +4372,7 @@ func (s *surface) keyDown(e js.Value) {
 		return
 	}
 	if name := actionKeys[k]; name != "" && v.el.Equal(el) && v.viewProps().HasAction(name) &&
-		v.events.Has(driver.EventAccessibilityAction) && !e.Get("isComposing").Bool() {
+		v.events.Has(driver.EventAccessibilityAction) && !composingKey(e) && !keyModifiers(e).HoldsShortcut(false) {
 		e.Call("preventDefault")
 		e.Call("stopPropagation")
 		s.send(v, driver.Event{Kind: driver.EventAccessibilityAction, Text: name})

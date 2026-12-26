@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/base/toast"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/i18n"
@@ -193,6 +194,35 @@ func TestToastReplacementFollowsNewContent(t *testing.T) {
 		app.Press("same-action")
 		if !nextAction || firstAction {
 			t.Fatalf("replacement action states are first=%v next=%v", firstAction, nextAction)
+		}
+	})
+}
+
+// TestToastReplacedByItsOwnPress keeps the toast that the callback of a pressed one shows under the same ID, and closes the pressed one otherwise.
+func TestToastReplacedByItsOwnPress(t *testing.T) {
+	each(t, func(t *testing.T, e core.Environment) {
+		var toaster *Toaster
+		app, _ := start(t, e, func(cx *core.Scope) core.Node {
+			toaster = NewToaster(cx)
+			return Toasts{Toaster: toaster, TestID: "toasts", CloseLabel: "Close"}
+		})
+		for _, next := range []string{"sync", "other"} {
+			retry := func() { toaster.Show(ToastContent{ID: next, Title: "Syncing", Duration: -1}) }
+			for press, failed := range map[string]ToastContent{
+				"sync-action": {Action: "Retry", OnAction: retry},
+				"sync":        {OnPress: retry},
+			} {
+				failed.ID, failed.Title, failed.Duration = "sync", "Sync failed", -1
+				toaster.Show(failed)
+				app.Advance(time.Second)
+				app.Press(press)
+				app.Advance(time.Second)
+				if texts := app.Texts(); slices.Contains(texts, "Sync failed") || !slices.Contains(texts, "Syncing") {
+					t.Fatalf("pressing %s, which shows %s, left %v", press, next, texts)
+				}
+				toaster.DismissAll()
+				app.Advance(time.Second)
+			}
 		}
 	})
 }
@@ -793,4 +823,43 @@ func TestToastsNoCloseOnEscape(t *testing.T) {
 			}
 		})
 	})
+}
+
+// A toast shows above a dialog or a popover: its action takes a press without closing them, and Escape still goes to the dialog.
+func TestToastsShowAboveDialogsAndPopovers(t *testing.T) {
+	for _, under := range []string{"dialog", "popover"} {
+		t.Run(under, func(t *testing.T) {
+			acted := 0
+			var tr *Toaster
+			app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+				open := core.NewSignal(cx, true)
+				tr = NewToaster(cx)
+				var n core.Node = Dialog{Open: open.Get, OnOpenChange: func(o bool, _ base.Reason) { open.Set(o) }, Title: "Under"}
+				if under == "popover" {
+					n = Popover{Open: open.Get, OnOpenChange: func(o bool, _ base.Reason) { open.Set(o) }, Trigger: Button{Text: "Open"}, Children: []core.Node{core.Text{Content: "Under"}}}
+				}
+				return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{n, Toasts{Toaster: tr, Placement: ToastTopEnd, CloseLabel: "Close"}}}
+			}, nsgotest.Size(800, 600), nsgotest.Environment(core.Environment{Idiom: core.IdiomDesktop, OS: core.OSMacOS}))
+			app.Post(func() {
+				tr.Show(ToastContent{ID: "t", Title: "Saved", Action: "Undo", OnAction: func() { acted++ }, Duration: -1})
+				tr.Show(ToastContent{ID: "stays", Title: "Stays", Duration: -1})
+			})
+			app.Settle()
+			app.Post(func() { tr.Dismiss("stays") })
+			app.Settle()
+			app.Press("id:t-action")
+			if acted != 1 || !app.Exists("Under") {
+				t.Fatalf("the toast's action ran %d times and the %s shows %v, want once and kept", acted, under, app.Exists("Under"))
+			}
+			if under == "dialog" {
+				app.Post(func() { tr.Show(ToastContent{ID: "again", Title: "Again", Duration: -1}) })
+				app.Settle()
+				app.Key("escape")
+				app.Settle()
+				if app.Exists("Under") || !app.Exists("Again") {
+					t.Errorf("Escape left the dialog %v and the toast %v, want the dialog closed alone", app.Exists("Under"), app.Exists("Again"))
+				}
+			}
+		})
+	}
 }

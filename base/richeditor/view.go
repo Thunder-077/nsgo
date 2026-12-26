@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nsgo-dev/nsgo/base"
+	"github.com/nsgo-dev/nsgo/base/internal/parts"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/logging"
 )
@@ -31,12 +32,27 @@ type Styles struct {
 	// SelectionHandle is the knobs at a touch selection's ends.
 	SelectionHandle core.Style
 	// ListMarker is the marker a list's item shows; TaskCheckbox a task
-	// item's box, whose Selected state is its check.
+	// item's box, centered on the item's first line, whose Selected state
+	// is its check and whose text color the check mark's. It is disabled
+	// in a read-only editor, keeping the look of its check.
 	ListMarker, TaskCheckbox core.Style
+	// DetailsMarker is the button before a fold's summary line, 20 points
+	// wide unless it gives a width.
+	DetailsMarker core.Style
+	// BlockHandle is the handle that drags blocks, 14 by 20 points unless it
+	// gives a size; DragSource goes on the blocks being dragged where they
+	// are, and DragPreview on the box by the pointer that shows them.
+	BlockHandle, DragSource, DragPreview core.Style
 	// TableResizeHandle is the line of a column or row being resized;
 	// TableGrip a table's grip over a column or beside a row;
 	// TableDropIndicator the line where one dragged will land.
 	TableResizeHandle, TableGrip, TableDropIndicator core.Style
+	// BubbleMenu is the overlay BubbleMenu's content shows in.
+	BubbleMenu core.Style
+	// BubbleMenuEnding merges over BubbleMenu as the menu goes, which it
+	// does once its Transition has run, at once without one or while the user
+	// asks for less motion.
+	BubbleMenuEnding core.Style
 }
 
 // Classes are Tailwind classes of the parts, by Styles' names, each under
@@ -48,8 +64,10 @@ type Classes struct {
 	GapCursor, DropCursor                            string
 	SelectedNode, SelectedCell                       string
 	SelectionHandle                                  string
-	ListMarker, TaskCheckbox                         string
+	ListMarker, TaskCheckbox, DetailsMarker          string
+	BlockHandle, DragSource, DragPreview             string
 	TableResizeHandle, TableGrip, TableDropIndicator string
+	BubbleMenu, BubbleMenuEnding                     string
 }
 
 // NodeProps is what a node view follows.
@@ -95,7 +113,8 @@ type View struct {
 	// an inline node's as a view in the line where the node stands.
 	NodeViews map[string]NodeView
 	// BubbleMenu is the app's content in an overlay over the selection's
-	// lines, shown while it returns one.
+	// lines, shown while it returns one. A Toolbar in it follows this
+	// editor's session without naming it.
 	BubbleMenu func() core.Node
 	// BubbleMenuPlacement is its side, above when 0, and BubbleMenuOffset
 	// its gap.
@@ -103,8 +122,20 @@ type View struct {
 	BubbleMenuOffset    core.Points
 	// LinkHint, when set, draws the hint of where a link goes that shows
 	// above the link mark's text while the pointer rests on it, on
-	// desktops, until it leaves, presses or scrolls.
+	// desktops, until it leaves, presses or scrolls. None shows for a link
+	// it returns nil for, as an app with a link card of its own does.
 	LinkHint func(base.LinkHint) core.Node
+	// DetailsMarker, when set, draws what the button before a fold's
+	// summary line shows in place of a triangle, following open.
+	DetailsMarker func(cx *core.Scope, open func() bool) core.Node
+	// TaskCheckbox, when set, draws what a task item's box shows in place
+	// of a check mark, following checked.
+	TaskCheckbox func(cx *core.Scope, checked func() bool) core.Node
+	// BlockHandle, when set, draws what a handle in the margin shows, beside
+	// the block the selection is in while the document can be edited. Dragging
+	// it carries that block, or the blocks a selection covers, by the pointer
+	// to where the drop cursor shows. The margin is the Content part's padding.
+	BlockHandle func(cx *core.Scope) core.Node
 	// OnChange receives the revision after a change of the document,
 	// and OnSelectionChange after a move of the selection: read them from
 	// the session.
@@ -178,7 +209,7 @@ func (r *Ref) PageBounds(pos int) core.Bounds {
 	r.v.rev.Get()
 	r.v.geo.Get()
 	r.v.compRev.Get()
-	c, ok := r.v.CoordsAtPos(pos)
+	c, ok := r.v.caretAt(pos)
 	origin, have := r.v.content.Bounds()
 	if !ok || !have {
 		return core.Bounds{}
@@ -202,7 +233,8 @@ func (r *Ref) Blur() {
 
 // RevealPosition scrolls the document to pos, and the scroll views around the
 // editor to show it there, once layout settles: to where align says, the start
-// when it is core.ScrollAlignDefault, as Reveal's vertical alignment.
+// when it is core.ScrollAlignDefault, as Reveal's vertical alignment. It opens
+// the closed folds around pos.
 func (r *Ref) RevealPosition(pos int, align core.ScrollAlignment, animated bool) {
 	if r == nil || r.v == nil {
 		return
@@ -210,6 +242,7 @@ func (r *Ref) RevealPosition(pos int, align core.ScrollAlignment, animated bool)
 	if align == core.ScrollAlignDefault {
 		align = core.ScrollAlignStart
 	}
+	r.v.unfold(pos, pos)
 	r.v.scheduleReveal(revealReq{kind: revealPos, pos: pos, align: align, animated: animated})
 }
 
@@ -270,6 +303,17 @@ type block struct {
 	// the space-joined classes of node decorations at pos.
 	selected  *core.Signal[bool]
 	decoClass *core.Signal[string]
+	// carried is true while a drag carries it.
+	carried *core.Signal[bool]
+	// lead marks a drag preview's copy of a carried block, without the
+	// margin that spaces the original in the document.
+	lead bool
+	// open is a fold's state, and marker its button; nil for other types.
+	open   *core.Signal[bool]
+	marker *core.Ref
+	// line is where a task item's first line is in it, for its box; nil for
+	// other types.
+	line *core.Signal[lineBox]
 	// Incremental reconcile state: built is true after the first reconcile;
 	// hadTextState / hadNodeDeco track whether this block's last render had
 	// composition/inline/widget decorations or node decorations; subHas* track
@@ -284,6 +328,9 @@ type block struct {
 	lastCompClauses []core.CompositionClause
 	lastDecos       []relDeco
 }
+
+// lineBox is a line's top and height, 0 until it is laid out.
+type lineBox struct{ y, height core.Points }
 
 func (b *block) posSignal(cx *core.Scope) *core.Signal[int] {
 	if b.posRev == nil {
@@ -348,6 +395,12 @@ type rv struct {
 	// leaves are the blocks that are atoms, in document order.
 	leaves []*block
 	tables []*block
+	// details are the folds in document order, one before those inside it.
+	details []*block
+	// foldsWere and syncing are, during a sync, the folds' states before it
+	// and its transactions.
+	foldsWere map[*Node]bool
+	syncing   []*Transaction
 	// tableList is tables as a signal, for their handles.
 	tableList *core.Signal[[]*block]
 	nextID    int
@@ -392,6 +445,7 @@ type rv struct {
 	sinkBlocks      []sinkBlock
 	sinkSel         core.TextRange
 	fieldSel        core.TextRange // selection reported by the field or expected with its latest edit
+	fieldSent       bool           // fieldSel is one the editor sent, which the field has yet to report
 	edits           int
 	flushing, dirty bool
 	// dragging is a keyboard's caret control moving the caret, from
@@ -413,7 +467,7 @@ type rv struct {
 	press                pressState
 	touch                touchState
 	tableDrag            *core.Signal[tableDragState]
-	blockDrag            *core.Signal[blockDragState]
+	blockDrag            *core.Signal[*blockDrag]
 	hovered              *core.Signal[string]
 	stop                 func() bool
 }
@@ -443,7 +497,7 @@ func (p View) Render(cx *core.Scope) core.Node {
 		composing: core.NewSignal(cx, ""), sink: core.NewSignal(cx, ""), sinkCenter: -1, content: new(core.Ref), vs: new(core.Ref), sinkRef: new(core.Ref),
 		viewport: core.NewSignal(cx, core.Size{}), scrollY: core.NewSignal(cx, core.Points(0)),
 		touch:     touchState{rev: core.NewSignal(cx, 0)},
-		tableDrag: core.NewSignal(cx, tableDragState{}), blockDrag: core.NewSignal(cx, blockDragState{target: -1}), hovered: core.NewSignal(cx, ""), tableList: core.NewSignalFunc(cx, []*block(nil), slices.Equal[[]*block])}
+		tableDrag: core.NewSignal(cx, tableDragState{}), blockDrag: core.NewSignal[*blockDrag](cx, nil), hovered: core.NewSignal(cx, ""), tableList: core.NewSignalFunc(cx, []*block(nil), slices.Equal[[]*block])}
 	v.looks = core.NewMemoFunc(cx, parseStyles(p), func(a, b *Styles) bool { return false })
 	if core.Untracked(cx, cx.Env().ReadsAccessibilityDocuments) {
 		v.access = &spokenDocument{}
@@ -451,8 +505,9 @@ func (p View) Render(cx *core.Scope) core.Node {
 	v.root = v.newBlock(s.State().Doc, nil)
 	v.sync(s.State())
 	v.lastSel, v.lastDoc = s.State().Selection, s.State().Doc
-	h := &viewHandle{focus: v.sinkRef.Focus, blur: v.sinkRef.Blur, geometry: v, page: v,
-		dragBlock: v.dragBlock, dragTo: v.dragTo, endDrag: v.endDrag, nextWord: v.cx.NextWord}
+	h := &viewHandle{focus: v.sinkRef.Focus, blur: v.sinkRef.Blur, geometry: v, caretAt: v.caretAt, page: v,
+		dragBlock: v.dragBlock, dragTo: v.dragTo, endDrag: v.endDrag, cancelDrag: v.cancelDrag, nextWord: v.cx.NextWord,
+		hidden: v.hiddenRanges, unfold: v.unfold}
 	s.views = append(s.views, h)
 	stop := s.Subscribe(func(st *State, trs []*Transaction) { v.changed(st, trs) })
 	cx.Cleanup(func() {
@@ -473,6 +528,13 @@ func (p View) Render(cx *core.Scope) core.Node {
 				v.applyReveal()
 			}
 		})
+	})
+	// A view built again in another's place takes its field with the focus it has, which no OnFocus says.
+	cx.Post(func() {
+		if v.sinkRef.HoldsFocus() {
+			v.focused.Set(true)
+			v.syncSink()
+		}
 	})
 	v.followShrinks()
 	v.reportContentSize()
@@ -497,6 +559,9 @@ func (p View) Render(cx *core.Scope) core.Node {
 						if !e.Stale {
 							v.scrollY.Set(e.Offset.Y)
 							v.link.hide()
+							if d := v.blockDrag.GetUntracked(); d != nil {
+								v.aimDrag(d)
+							}
 						}
 						if p.OnScroll != nil {
 							p.OnScroll(e)
@@ -505,10 +570,11 @@ func (p View) Render(cx *core.Scope) core.Node {
 					// The user's scroll wins over a reveal still waiting for its place.
 					OnScrollDragStart: func(core.ScrollEvent) { v.revealReq = revealReq{} },
 					OnLayout:          func(b core.Bounds) { v.viewport.Set(b.Size) },
-					Children:          []core.Node{v.contentBox()}},
+					Children:          []core.Node{v.contentBox(), v.detailsButtons()}},
 			}},
 			v.bubbleMenu(),
 			v.linkHint(),
+			v.dragPreview(),
 			core.Show{When: func() bool { return v.focused.Get() && v.composing.Get() == "" }, Then: func(cx *core.Scope) core.Node {
 				v.keys(cx)
 				return core.Group{}
@@ -537,10 +603,17 @@ func rootStyle(p View) (core.Style, func() core.Style) {
 
 func (v *rv) newBlock(n *Node, parent *block) *block {
 	v.nextID++
-	return &block{id: v.nextID, typ: n.Type, node: core.NewSignalFunc(v.cx, n, func(a, b *Node) bool { return a == b }), nowNode: n, parent: parent,
+	b := &block{id: v.nextID, typ: n.Type, node: core.NewSignalFunc(v.cx, n, func(a, b *Node) bool { return a == b }), nowNode: n, parent: parent,
 		kids: core.NewSignalFunc(v.cx, []*block(nil), slices.Equal[[]*block]), ref: new(core.Ref), textRev: core.NewSignal(v.cx, 0),
 		rect: core.NewSignal(v.cx, Rect{}), listIndex: core.NewSignal(v.cx, 0),
-		selected: core.NewSignal(v.cx, false), decoClass: core.NewSignal(v.cx, ""), lastCompAt: -1}
+		selected: core.NewSignal(v.cx, false), decoClass: core.NewSignal(v.cx, ""), carried: core.NewSignal(v.cx, false), lastCompAt: -1}
+	if detailsRole(n.Type) == "details" {
+		b.open, b.marker = core.NewSignal(v.cx, v.firstFold(n)), new(core.Ref)
+	}
+	if parent != nil && parent.typ != nil && taskItemOf(n.Type, parent.typ) {
+		b.line = core.NewSignal(v.cx, lineBox{})
+	}
+	return b
 }
 
 // entry is a node and where it is.
@@ -767,6 +840,9 @@ func (v *rv) shiftAndCollect(b *block, delta int) {
 			if tableRole(k.typ) == "table" {
 				v.tables = append(v.tables, k)
 			}
+			if k.open != nil {
+				v.details = append(v.details, k)
+			}
 			v.shiftAndCollect(k, delta)
 		}
 	}
@@ -776,6 +852,9 @@ func (v *rv) reconcile(b *block, n *Node, pos int) {
 	sameNode := b.built && b.nowNode == n
 	delta := pos - b.pos
 	moved := b.built && delta != 0
+	if b.built && !sameNode && b.open != nil {
+		v.refold(b, n)
+	}
 	b.nowNode, b.pos = n, pos
 	if !sameNode {
 		b.node.Set(n)
@@ -831,6 +910,9 @@ func (v *rv) reconcile(b *block, n *Node, pos int) {
 	}
 	if tableRole(n.Type) == "table" {
 		v.tables = append(v.tables, b)
+	}
+	if b.open != nil {
+		v.details = append(v.details, b)
 	}
 	lo, hi := pos+1, pos+1+n.Content.Size
 	if sameNode && !b.subHasTextState && !b.subHasNodeDeco &&
@@ -991,7 +1073,7 @@ func (v *rv) sync(st *State) {
 		v.syncSelectedNode(st)
 		return
 	}
-	v.textblocks, v.leaves, v.tables = v.textblocks[:0], v.leaves[:0], v.tables[:0]
+	v.textblocks, v.leaves, v.tables, v.details = v.textblocks[:0], v.leaves[:0], v.tables[:0], v.details[:0]
 	v.reconcile(v.root, st.Doc, -1)
 	if !slices.Equal(v.tableList.GetUntracked(), v.tables) {
 		v.tableList.Set(slices.Clone(v.tables))
@@ -1012,7 +1094,10 @@ func (v *rv) changed(st *State, trs []*Transaction) {
 	}
 	scrolled := false
 	v.cx.Batch(func() {
+		synced := v.noteFolds(trs)
 		v.sync(st)
+		synced()
+		v.followDrag(trs)
 		v.rev.Update(func(n int) int { return n + 1 })
 		for _, tr := range trs {
 			if tr.ScrolledIntoView() {
@@ -1541,14 +1626,19 @@ func (w inlineView) Render(cx *core.Scope) core.Node {
 			}
 		},
 	}
-	view := core.View{OnPress: func(core.PressEvent) {
-		st := v.s.State()
+	press := func(core.PressEvent) {
 		if pos := w.pos(); pos >= 0 && isNodeSelectable(w.leaf) {
 			v.sinkRef.Focus()
-			v.s.Dispatch(st.Tr().SetSelection(NodeSelectionAt(st.Doc, pos)))
+			v.pressNode(pos, w.leaf)
 		}
-	}, Children: []core.Node{f(cx, props)}}
-	if !core.Untracked(cx, cx.Env().Desktop) {
+	}
+	view := core.View{Children: []core.Node{f(cx, props)}}
+	if core.Untracked(cx, cx.Env().Desktop) {
+		// On the press, not its release: a pointer that moves in between
+		// is the content's drag.
+		view.OnPressDown = press
+	} else {
+		view.OnPress = press
 		view.OnLongPress = func(core.PressEvent) {
 			st := v.s.State()
 			if pos := w.pos(); pos >= 0 && isNodeSelectable(w.leaf) {
@@ -1592,9 +1682,16 @@ func (v *rv) nodeLook(b *block, s *Styles) (core.Style, string) {
 	if dc := b.decoClass.Get(); dc != "" {
 		class = append(class, dc)
 	}
+	if b.lead {
+		st.Margin = core.Edges{}
+	}
 	if v.nodeSelected(b) {
 		st = st.Merge(s.SelectedNode)
 		class = append(class, v.p.Classes.SelectedNode)
+	}
+	if b.carried.Get() {
+		st = st.Merge(s.DragSource)
+		class = append(class, v.p.Classes.DragSource)
 	}
 	return st, strings.Join(slices.DeleteFunc(class, func(s string) bool { return s == "" }), " ")
 }
@@ -1627,7 +1724,7 @@ func (v *rv) blockView(cx *core.Scope, b *block) core.Node {
 		if !b.typ.IsLeaf() {
 			content = v.innerView(b)
 		}
-		return core.View{Ref: b.ref, Children: []core.Node{f(cx, NodeProps{Node: b.node.Get, Editor: v.s, Content: content,
+		view := core.View{Ref: b.ref, Children: []core.Node{f(cx, NodeProps{Node: b.node.Get, Editor: v.s, Content: content,
 			Pos:      func() int { b.posSignal(v.cx).Get(); return b.pos },
 			Selected: func() bool { return v.nodeSelected(b) },
 			SetAttrs: func(a Attrs) {
@@ -1637,6 +1734,22 @@ func (v *rv) blockView(cx *core.Scope, b *block) core.Node {
 				}
 				v.s.Dispatch(tr)
 			}})}}
+		if b.typ.IsLeaf() {
+			// Others' content has the part itself.
+			view.StyleFunc = func() core.Style {
+				if b.carried.Get() {
+					return v.looks.Get().DragSource
+				}
+				return core.Style{}
+			}
+			view.ClassFunc = func() string {
+				if b.carried.Get() {
+					return v.p.Classes.DragSource
+				}
+				return ""
+			}
+		}
+		return view
 	}
 	return v.innerView(b)
 }
@@ -1653,13 +1766,16 @@ func (v *rv) innerView(b *block) core.Node {
 	bump := func(core.Bounds) { v.geo.Update(func(i int) int { return i + 1 }) }
 	switch {
 	case b.typ.IsTextblock():
+		bump := func(at core.Bounds) { bump(at); v.placeTaskCheckbox(b) }
 		return core.Text{Ref: b.ref, SpansFunc: func() []core.Span { return v.spans(b) }, StyleFunc: look, ClassFunc: class,
 			// The text itself takes no presses: the content box places the
 			// caret by them; its inline views take their own.
 			PointerEvents: core.PointerEventsBoxNone,
-			OnLayout:      bump, OnTextLayout: func([]core.TextLine) { v.geo.Update(func(i int) int { return i + 1 }) }}
+			OnLayout:      bump, OnTextLayout: func([]core.TextLine) { bump(core.Bounds{}) }}
 	case tableRole(b.typ) == "table":
 		return v.tableView(b, look, class)
+	case b.open != nil:
+		return v.detailsView(b, look, class, bump)
 	case b.typ.IsAtom():
 		return core.View{Ref: b.ref, StyleFunc: look, ClassFunc: class, OnLayout: bump}
 	}
@@ -1677,17 +1793,8 @@ func (v *rv) innerView(b *block) core.Node {
 func (v *rv) marker(b *block) core.Node {
 	list := b.parent
 	place := core.Style{Position: core.Absolute, Top: core.Pt(0), Left: core.Pt(-24), Width: core.Pt(20)}
-	if b.typ.Name == "taskItem" || list.typ.Spec.Extra["list"] == true {
-		return core.View{Role: core.RoleCheckbox, NoFocus: true, Class: v.p.Classes.TaskCheckbox,
-			Selected:  func() bool { c, _ := b.node.Get().Attrs["checked"].(bool); return c },
-			StyleFunc: func() core.Style { return place.Merge(v.looks.Get().TaskCheckbox) },
-			OnPress: func(core.PressEvent) {
-				if !v.s.Editable() {
-					return
-				}
-				c, _ := b.nowNode.Attrs["checked"].(bool)
-				v.s.Dispatch(v.s.State().Tr().SetNodeAttribute(b.pos, "checked", !c))
-			}}
+	if b.line != nil {
+		return v.taskCheckbox(b, place)
 	}
 	return core.Text{Class: v.p.Classes.ListMarker, PointerEvents: core.PointerEventsNone,
 		StyleFunc: func() core.Style {
@@ -1706,6 +1813,79 @@ func (v *rv) marker(b *block) core.Node {
 			}
 			return []string{"•", "◦", "▪"}[depth%3]
 		}}
+}
+
+// taskItemOf says t is an item with a checkbox in a list of type list.
+func taskItemOf(t, list *NodeType) bool {
+	return t.Name == "taskItem" || list.Spec.Extra["list"] == true
+}
+
+// taskCheckbox is a task item's box. A strip as tall as the item's first
+// line centers it there, whatever the line's font and the box's size.
+func (v *rv) taskCheckbox(b *block, place core.Style) core.Node {
+	place.Top, place.AlignItems, place.JustifyContent, place.Cursor = core.Length{}, core.AlignCenter, core.JustifyCenter, core.CursorDefault
+	checked := func() bool { c, _ := b.node.Get().Attrs["checked"].(bool); return c }
+	fixed := func() bool { v.rev.Get(); return !v.s.Editable() }
+	mark := v.p.TaskCheckbox
+	if mark == nil {
+		mark = checkMark
+	}
+	box := core.View{Role: core.RoleCheckbox, NoFocus: true, Class: v.p.Classes.TaskCheckbox, TestID: "rich-editor-task-checkbox",
+		Selected: checked,
+		// What nobody may change does not answer the pointer, yet shows its
+		// check, whose state style a disabled view leaves out.
+		Disabled: fixed,
+		StyleFunc: func() core.Style {
+			s := place.Merge(v.looks.Get().TaskCheckbox)
+			if fixed() && checked() && s.Selected != nil {
+				s = s.Merge(*s.Selected)
+			}
+			return s
+		},
+		OnPress: func(core.PressEvent) {
+			c, _ := b.nowNode.Attrs["checked"].(bool)
+			v.s.Dispatch(v.s.State().Tr().SetNodeAttribute(b.pos, "checked", !c))
+		},
+		Children: []core.Node{core.Dynamic(func(cx *core.Scope) core.Node { return mark(cx, checked) })}}
+	return core.View{PointerEvents: core.PointerEventsBoxNone,
+		StyleFunc: func() core.Style {
+			at := b.line.Get()
+			s := core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(at.y), Height: core.Pt(at.height)}
+			if at.height > 0 {
+				s.JustifyContent = core.JustifyCenter
+			}
+			return s
+		},
+		Children: []core.Node{box}}
+}
+
+// checkMark is the check of a task item's box, in the text's color. It keeps
+// its room while unchecked, so a box without a size of its own takes presses.
+func checkMark(_ *core.Scope, checked func() bool) core.Node {
+	return core.Text{Content: "✓", StyleFunc: func() core.Style {
+		if checked() {
+			return core.Style{}
+		}
+		return core.Style{Opacity: core.Alpha(0)}
+	}}
+}
+
+// placeTaskCheckbox follows where the first line of a task item is, after a
+// layout of b, when it is the item's first block.
+func (v *rv) placeTaskCheckbox(b *block) {
+	item := b.parent
+	if item == nil || item.line == nil {
+		return
+	}
+	if kids := item.kids.GetUntracked(); len(kids) == 0 || kids[0] != b {
+		return
+	}
+	text, ok := b.ref.Bounds()
+	box, have := item.ref.Bounds()
+	line, laid := b.ref.TextCaretBox(0, false)
+	if ok && have && laid {
+		item.line.Set(lineBox{y: text.Origin.Y - box.Origin.Y + line.Origin.Y, height: line.Size.Height})
+	}
 }
 
 func (v *rv) contentBox() core.Node {
@@ -1743,7 +1923,13 @@ func (v *rv) contentBox() core.Node {
 		if app := core.InputContextMenu(v.cx); app != nil || native {
 			box.OnContextMenu = v.contextMenu(app)
 		}
-		box.Responder = &core.Responder{Claims: []core.TouchClaim{{OnMove: true}},
+		// Only a press of the content drags: claiming one of a control in it,
+		// a fold's marker, a checkbox or a node view's button, would cancel it
+		// for a pointer that moves a little. The touch starts before its press
+		// is reported, so its start forgets the press before.
+		box.Responder = &core.Responder{Claims: []core.TouchClaim{
+			{Capture: true, Ask: func(core.ResponderEvent) bool { v.press.unit = 0; return false }},
+			{OnMove: true, Ask: func(core.ResponderEvent) bool { return v.press.unit != 0 }}},
 			OnMove:      func(e core.ResponderEvent) { v.dragMove(e.Position) },
 			OnRelease:   func(core.ResponderEvent) { v.dragEnd() },
 			OnTerminate: func(core.ResponderEvent) { v.dragEnd() }}
@@ -1760,7 +1946,7 @@ func (v *rv) contentBox() core.Node {
 			OnTerminate: func(core.ResponderEvent) { v.endSweep() },
 		}
 	}
-	box.Children = []core.Node{v.selectionLayer(), v.kidViews(v.root), v.placeholder(), v.caret(), v.gapCursor(), v.dropCursor(), v.tableControls(), v.handles()}
+	box.Children = []core.Node{v.selectionLayer(), v.kidViews(v.root), v.placeholder(), v.caret(), v.gapCursor(), v.dropCursor(), v.tableControls(), v.handles(), v.blockHandle()}
 	return box
 }
 
@@ -1801,7 +1987,7 @@ func (v *rv) caret() core.Node {
 				v.geo.Get()
 				v.composing.Get()
 				v.compRev.Get()
-				r, _ := v.CoordsAtPos(v.s.State().Selection.Head())
+				r, _ := v.caretAt(v.s.State().Selection.Head())
 				return core.Style{Position: core.Absolute, Left: core.Pt(core.Points(r.X)), Top: core.Pt(core.Points(r.Y)),
 					Width: core.Pt(2), Height: core.Pt(core.Points(r.Height))}.Merge(v.looks.Get().Caret)
 			}}
@@ -1856,11 +2042,53 @@ func (v *rv) bubbleMenu() core.Node {
 	if v.p.BubbleMenu == nil {
 		return core.Group{}
 	}
+	placement := v.p.BubbleMenuPlacement
+	if placement == core.PlaceDefault {
+		placement = core.PlaceTop
+	}
 	shown := core.NewMemo(v.cx, func() bool { return v.p.BubbleMenu() != nil })
-	return core.Show{When: shown.Get, Then: func(cx *core.Scope) core.Node {
-		placement := v.p.BubbleMenuPlacement
-		return core.Overlay{Placement: placement, Offset: v.p.BubbleMenuOffset,
+	return core.Presence{When: shown.Get, Then: func(cx *core.Scope) core.Node {
+		followSession(cx, v.s)
+		// As it goes, it keeps its content and place.
+		stays := func() bool { return cx.Present() && shown.Get() }
+		var content core.Node
+		var anchor core.Bounds
+		var gone func()
+		ending := parts.Important(v.p.Classes.BubbleMenuEnding)
+		cx.OnExit(func(done func()) {
+			if v.looks.Get().BubbleMenuEnding.IsZero() && ending == "" || v.cx.Env().ReduceMotion() {
+				done()
+				return
+			}
+			gone = done
+		})
+		return core.Overlay{Placement: placement, Offset: v.p.BubbleMenuOffset, Margin: 4, TestID: "rich-editor-bubble-menu",
+			Class: v.p.Classes.BubbleMenu, ClassFunc: func() string {
+				if cx.Present() {
+					return ""
+				}
+				return ending
+			}, StyleFunc: func() core.Style {
+				s := v.looks.Get()
+				if cx.Present() {
+					return s.BubbleMenu
+				}
+				// Its Animation brought it in, and a change of style would
+				// play it again.
+				going := s.BubbleMenu
+				going.Animation = core.KeyframeAnimation{}
+				return going.Merge(s.BubbleMenuEnding)
+			},
+			Closing: func() bool { return !cx.Present() },
+			OnTransitionEnd: func() {
+				if gone != nil {
+					gone()
+				}
+			},
 			AnchorBounds: func() core.Bounds {
+				if !stays() {
+					return anchor
+				}
 				v.rev.Get()
 				v.geo.Get()
 				v.compRev.Get()
@@ -1869,9 +2097,19 @@ func (v *rv) bubbleMenu() core.Node {
 				if !ok || !have {
 					return core.Bounds{}
 				}
-				return core.Bounds{Origin: core.Point{X: origin.Origin.X + core.Points(r.X), Y: origin.Origin.Y + core.Points(r.Y)},
+				v.touch.rev.Get()
+				if v.hasTextHandles() {
+					r = menuBoundsAroundHandles(r)
+				}
+				anchor = core.Bounds{Origin: core.Point{X: origin.Origin.X + core.Points(r.X), Y: origin.Origin.Y + core.Points(r.Y)},
 					Size: core.Size{Width: core.Points(r.Width), Height: core.Points(r.Height)}}
+				return anchor
 			},
-			Children: []core.Node{core.Dynamic(func(*core.Scope) core.Node { return v.p.BubbleMenu() })}}
+			Children: []core.Node{core.Dynamic(func(*core.Scope) core.Node {
+				if stays() {
+					content = v.p.BubbleMenu()
+				}
+				return content
+			})}}
 	}}
 }

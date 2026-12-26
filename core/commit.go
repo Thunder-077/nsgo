@@ -43,11 +43,15 @@ func (t *Tree) commit(shared bool) *driver.MountBatch {
 	t.rt.check()
 	if !t.changed {
 		t.activated = nil
+		t.instantBack = false
 		return nil
 	}
 	prevCommitting := t.rt.committing
 	t.rt.committing = true
-	defer func() { t.rt.committing = prevCommitting }()
+	defer func() {
+		t.rt.committing = prevCommitting
+		t.instantBack = false
+	}()
 	prevLayoutStats := t.rt.activeLayoutStats
 	t.rt.activeLayoutStats = &t.layoutStats
 	defer func() { t.rt.activeLayoutStats = prevLayoutStats }()
@@ -67,6 +71,7 @@ func (t *Tree) commit(shared bool) *driver.MountBatch {
 		// The last batch was these items, done with now.
 		clear(t.items)
 		t.shrinkItems(t.lastItems)
+		t.lastShared = false
 	}
 	t.items = t.items[:0]
 	clear(t.attachFitted)
@@ -480,6 +485,9 @@ func (t *Tree) flushCommands() {
 func (t *Tree) commitRound() {
 	t.changed = false
 	t.fullRound, t.full = t.full, false
+	if t.fullRound {
+		t.backPlaces = nil
+	}
 	env := t.root.Env()
 	if scale := env.fontScale.GetUntracked(); scale != t.fontScale {
 		t.fontScale = scale
@@ -605,6 +613,9 @@ func (t *Tree) commitRound() {
 		t.keepEdgePins()
 	}
 	t.updateTooltipDescriptions()
+	if len(t.yielding) > 0 {
+		t.updateYielding()
+	}
 	// System headers cover what the stacks' places decide.
 	for range 2 {
 		if t.nav == nil || !t.nav.sizeHeaders(t) {
@@ -698,7 +709,8 @@ func (t *Tree) commitRound() {
 	t.emitAnimation()
 	t.lap(phaseMount)
 	if t.keysChanged {
-		t.keysChanged = false
+		// What shows the keymap's owners shows the back handlers' too.
+		t.keysChanged, t.backPlaces = false, nil
 		t.items = append(t.items, driver.MountItem{Kind: driver.ItemKeymap, Payload: t.keymap(), HeldKeys: t.heldKeys, HeldMouseButtons: t.heldMouse})
 		t.followHome()
 	}
@@ -744,10 +756,11 @@ func (t *Tree) commitRound() {
 	if devtools.Available && t.bumpAudit != nil {
 		t.bumpAudit()
 	}
-	t.sizeBars()
+	t.insetBars()
 	t.reportFit()
 	t.reportWatches()
 	t.reportBoundsWatches()
+	t.reportDirectionWatches()
 	reports := t.reports
 	t.reports = nil
 	for _, r := range reports {
@@ -1737,7 +1750,7 @@ func (t *Tree) emitParts(n *node) bool {
 			in.deferredSelection = nil
 			t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemSelection, ID: n.id, Selection: sel})
 		}
-		if first && !t.remounting && in.autoFocus && !n.hidden && t.mayMoveFocus(n.owner) {
+		if first && !t.remounting && in.autoFocus && !n.hidden && takesAskedFocus(n) && t.mayMoveFocus(n.owner) {
 			t.focusNoReveal = n
 			t.command(driver.ItemFocus, n)
 		}
@@ -1771,6 +1784,9 @@ func (t *Tree) emitParts(n *node) bool {
 				NoCloseOnSwipe: m.NoCloseOnSwipe, Orientations: m.IOS.SupportedOrientations,
 				NoCloseOnEscape: m.NoCloseOnEscape, NoCloseOnBackdropPress: m.NoCloseOnBackdropPress,
 				StatusBarTranslucent: m.Android.StatusBarTranslucent}})
+			if !n.hidden {
+				t.focusModal(n)
+			}
 		}
 	case n.canvas != nil:
 		if cn := n.canvas; cn.fresh && cn.drawing != nil && !t.holdPixels(n, drawingFramesStale(cn.drawing, cn.frames)) {
@@ -1848,6 +1864,9 @@ func (t *Tree) emitParts(n *node) bool {
 				c.HeaderInset = inset
 				c.Behavior.ContentInset.Top += inset
 			}
+		}
+		if sc.flexContent && n.showsAllContent(&c) {
+			c.Behavior.NoScroll = true
 		}
 		if first || sc.resend || !c.Equal(&sc.sent) {
 			sc.resend = false

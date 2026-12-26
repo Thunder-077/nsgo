@@ -132,7 +132,7 @@ const (
 	// ItemCanvas replaces a canvas's drawing (Drawing), in the view's
 	// coordinates.
 	ItemCanvas
-	// ItemSetClipboard puts Value on the clipboard, or on the primary selection when Primary is set. On marks it sensitive, a secret the platform keeps out of clipboard history, managers, other devices and its own previews where it can; Time, when positive, is how long until it expires, which platforms with a native expiration (iOS) set as well, while core sends ItemClearClipboard after it on every platform. When Count is nonzero, which core sends only where Environment.ClipboardWriteResult, EventClipboard reports the outcome. Primary is sent only where Environment.PrimarySelection is set.
+	// ItemSetClipboard puts Value on the clipboard, or on the primary selection when Primary is set. On marks it sensitive, a secret the platform keeps out of clipboard history, managers, other devices and its own previews where it can; Time, when positive, is how long until it expires, which platforms with a native expiration (iOS) set as well, while core sends ItemClearClipboard after it on every platform. When Count is nonzero, which core sends only where Environment.ClipboardWriteResult, EventClipboard reports the outcome. Primary is sent only where Environment.PrimarySelection is set. Payload, when set, is the same content as HTML (HTML()), which goes on the clipboard beside the text where the platform takes one.
 	ItemSetClipboard
 	// ItemReadClipboard asks for what Clipboard names, from the primary selection when Primary is set; the platform answers with EventClipboard carrying Count. Primary is sent only where Environment.PrimarySelection is set.
 	ItemReadClipboard
@@ -504,6 +504,10 @@ const (
 	// ItemHoldBackgroundTime asks the system to keep the app running after it leaves the screen, as hold Count, for the reason Value; ItemReleaseBackgroundTime ends hold Count, and does nothing for one that ended. A platform that grants no such time ignores both; one that does reports EventBackgroundTimeExpired when it refuses the hold or takes the time back, and by then ends it itself.
 	ItemHoldBackgroundTime
 	ItemReleaseBackgroundTime
+	// ItemPickMedia shows the system's photo-library media picker (images,
+	// videos, or both) for Media; the platform answers with EventFiles
+	// carrying Count.
+	ItemPickMedia
 )
 
 // EditAction is an editing action of an input's edit menus (ItemEditMenu, EventEditAction, ItemEditCommand), and a bitmask of them, such as the actions an input's EventContextMenu reports it can take.
@@ -767,6 +771,7 @@ func (m MountItem) PictureInPicture() *PictureInPictureConfig {
 func (m MountItem) Video() *VideoConfig           { v, _ := m.Payload.(*VideoConfig); return v }
 func (m MountItem) Native() *NativeConfig         { v, _ := m.Payload.(*NativeConfig); return v }
 func (m MountItem) Data() any                     { return m.Payload }
+func (m MountItem) HTML() string                  { v, _ := m.Payload.(string); return v }
 func (m MountItem) Animation() []AnimationOp      { v, _ := m.Payload.([]AnimationOp); return v }
 func (m MountItem) Zoom() *ZoomRequest            { v, _ := m.Payload.(*ZoomRequest); return v }
 func (m MountItem) Sticky() []StickyCell          { v, _ := m.Payload.([]StickyCell); return v }
@@ -794,6 +799,7 @@ func (m MountItem) Permission() *PermissionRequest { v, _ := m.Payload.(*Permiss
 func (m MountItem) Awake() *KeepAwake              { v, _ := m.Payload.(*KeepAwake); return v }
 func (m MountItem) Progress() *TaskProgress        { v, _ := m.Payload.(*TaskProgress); return v }
 func (m MountItem) Files() *FilesRequest           { v, _ := m.Payload.(*FilesRequest); return v }
+func (m MountItem) Media() *MediaRequest           { v, _ := m.Payload.(*MediaRequest); return v }
 func (m MountItem) Save() *SaveRequest             { v, _ := m.Payload.(*SaveRequest); return v }
 func (m MountItem) Directories() *DirectoriesRequest {
 	v, _ := m.Payload.(*DirectoriesRequest)
@@ -1220,9 +1226,10 @@ type ModalConfig struct {
 type ScreenConfig struct {
 	Title string
 	// HeaderHidden hides the header; HeaderHeight is then 0.
-	HeaderHidden      bool
-	HeaderTransparent bool
-	LargeTitle        bool
+	HeaderHidden             bool
+	HeaderTransparent        bool
+	HeaderBackgroundOnScroll bool
+	LargeTitle               bool
 	// TitleFont and LargeTitleFont override the native title fonts; zero fields keep their platform defaults.
 	TitleFont, LargeTitleFont Font
 	// RightWithLargeTitle moves Android's trailing view beside its large title, returning to the toolbar as the header collapses.
@@ -1308,7 +1315,8 @@ type HeaderSymbol struct {
 // Equal reports whether a and b describe the same screen header configuration.
 func (a ScreenConfig) Equal(b ScreenConfig) bool {
 	return a.Title == b.Title && a.HeaderHidden == b.HeaderHidden &&
-		a.HeaderTransparent == b.HeaderTransparent && a.LargeTitle == b.LargeTitle &&
+		a.HeaderTransparent == b.HeaderTransparent && a.HeaderBackgroundOnScroll == b.HeaderBackgroundOnScroll &&
+		a.LargeTitle == b.LargeTitle &&
 		a.TitleFont.Equal(b.TitleFont) && a.LargeTitleFont.Equal(b.LargeTitleFont) &&
 		a.RightWithLargeTitle == b.RightWithLargeTitle && a.CanGoBack == b.CanGoBack &&
 		a.BackHidden == b.BackHidden && a.BackTitle == b.BackTitle &&
@@ -1517,20 +1525,24 @@ type ViewProps struct {
 	// so ViewProps stay comparable; read it with ActionList.
 	Actions *[]AccessibilityAction
 	TestID  string
-	// WindowDrag, PanActivation and selections are decided on the main
-	// thread.
-	WindowDrag    WindowDrag
-	PanActivation PanActivation
+	// WindowDrag, PanActivation, WheelActivation and selections are decided
+	// on the main thread.
+	WindowDrag      WindowDrag
+	PanActivation   PanActivation
+	WheelActivation WheelActivation
 	// PanScrollHandoff: the view's pan shares a drag with the scroll view
 	// inside it where the drag starts, on iOS and Android (View.PanScrollHandoff).
 	PanScrollHandoff bool
-	// WheelNotchesOnly: the view's OnWheel takes only a mouse wheel's
-	// notches, leaving a touchpad's scrolls to the scroll views around it
-	// (View.WheelNotchesOnly).
-	WheelNotchesOnly bool
+	// TouchPassive: the view only watches the touches it hears, so the web
+	// leaves scroll views their drags (View.TouchPassive).
+	TouchPassive bool
 	// ScrollTarget, when non-zero, names the scroll view that scrolls starting
 	// on this view go to (View.ScrollTarget).
 	ScrollTarget NodeID
+	// TouchResponder says the view claims touches as a touch responder
+	// (View.Responder), so a press on it is the view's and selection
+	// areas behind it do not select.
+	TouchResponder bool
 	// SelectionArea is a view's, Selectable, ContinuesText and SelectionColor a text's.
 	SelectionArea  bool
 	Selectable     Selectable
@@ -1705,6 +1717,11 @@ const (
 	RoleTreeGrid
 	// RoleRowHeader is a row's cell that names it, ARIA's rowheader.
 	RoleRowHeader
+	// RoleTabPanel is the content a RoleTab shows, ARIA's tabpanel: a tab that lists it in Controls names it unless it has a name of its own.
+	RoleTabPanel
+	// RoleList holds RoleListItems, ARIA's list and listitem, which screen readers announce with their count; unlike RoleListbox its items are not picked.
+	RoleList
+	RoleListItem
 )
 
 // ScrollConfig configures a scroll view.
@@ -1888,12 +1905,13 @@ type ImageSource struct {
 	// when mounted or prepared, and custom headers are stripped across
 	// cross-origin redirects.
 	Headers map[string]string
-	Data    []byte
-	// Compressed, when set, holds a GPU block-compressed 2D texture (BC1/BC3/BC7, ETC2, or ASTC 4x4). Backends that draw images on the GPU upload it natively when the device supports Format; other backends and devices without Format decode level 0 to premultiplied RGBA once and cache it.
+	// Data is the encoded image. The app must not write to it once a source has it: the same buffer is taken for the same image, so another image needs another buffer.
+	Data []byte
+	// Compressed, when set, holds a GPU block-compressed 2D texture (BC1/BC3/BC6H/BC7, ETC2, or ASTC 4x4). Backends that draw images on the GPU upload it natively when the device supports Format; other backends and devices without Format decode level 0 to premultiplied RGBA once and cache it.
 	Compressed *CompressedImage
 	// Pixels, when set, is the image itself, premultiplied as image.RGBA is: nothing loads or decodes, and the view fires no load events and fades nothing in. The core copies it when the commit that carries a new Pixels or Version runs, so the app may write the next frame into the same buffer from then on, from its next RequestAnimationFrame callback for one. Without Size it measures its pixels in points. An Image's Source, a canvas's images and a Shader's Images take pixels; a Placeholder, which shows while a source loads, ignores them.
 	Pixels *image.RGBA
-	// Frozen promises the app never writes Pixels again, as for a decoded image it caches: the core then sends the buffer itself instead of a copy each time a view mounts it, unless its rows need packing at the origin.
+	// Frozen promises the app never writes Pixels again, as for a decoded image it caches: the core then sends the buffer itself instead of a copy each time a view mounts it or a canvas draws it, unless its rows need packing at the origin.
 	Frozen bool
 	// Offscreen, when set, is a recorded 2D drawing that platforms render once into a retained offscreen surface keyed by (ID, Version) and reuse across frames without re-executing its drawing operations. Like Pixels, it loads nothing and fires no load events.
 	Offscreen *OffscreenCanvas
@@ -2029,7 +2047,7 @@ func (s ImageSource) Density() float32 {
 	return ImageDensity(s.URI)
 }
 
-// Key returns a string naming the image s loads, for caches: its URI, a digest of its bytes or compressed blocks, an offscreen canvas's ID and version, or where its pixels are and their version. Bytes are named by what they hold, not where: a collected buffer's address can come back in a new buffer of the same length, which must not be handed the image cached for the old one (#738).
+// Key returns a string naming the image s loads, for caches: its URI, a digest of its bytes or compressed blocks, an offscreen canvas's ID and version, or where its pixels are and their version. Bytes are named by what they hold, not where: a collected buffer's address can come back in a new buffer of the same length, which must not be handed the image cached for the old one (#738). A buffer is hashed only the first time.
 func (s ImageSource) Key() string {
 	var key string
 	switch {
@@ -2042,7 +2060,7 @@ func (s ImageSource) Key() string {
 	case s.Compressed != nil:
 		key = s.Compressed.Key()
 	case len(s.Data) > 0:
-		key = fmt.Sprintf("data:%x", Sum256(s.Data))
+		key = inlineDataKey(s.Data)
 	default:
 		key = s.URI
 		if HasSchemePrefix(key, "http") || HasSchemePrefix(key, "https") {

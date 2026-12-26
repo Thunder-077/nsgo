@@ -99,7 +99,7 @@ func TestKeyNamesMatchOnKeys(t *testing.T) {
 	}{
 		{'A', "a"}, {'Z', "z"}, {'0', "0"}, {'9', "9"},
 		{0x60, "0"}, {0x69, "9"}, {0x70, "f1"}, {0x87, "f24"},
-		{0x1B, "escape"}, {0x0D, "enter"}, {0x20, "space"}, {0x2C, "printscreen"},
+		{0x1B, "escape"}, {0x0D, "enter"}, {0x20, "space"}, {0x2C, "printscreen"}, {0x2D, "insert"},
 		{0x10, ""}, {0x11, ""}, {0x12, ""},
 	} {
 		if got := keyName(c.vk); got != c.want {
@@ -1048,7 +1048,12 @@ func TestEditModelEdits(t *testing.T) {
 	eq(m.caret, 11)
 	m.selectRange(2, 2)
 	m.setText("héllo")
-	eq(m.caret, 1)
+	eq(m.caret, 3)
+	// An edit the app rejected or reformatted keeps the caret at the edit.
+	m = editModelOf("12x34")
+	m.selectRange(3, 3)
+	m.setText("1234")
+	eq(m.caret, 2)
 	// Typing and deleting.
 	m = editModelOf("")
 	for _, c := range []string{"a", "b", "c"} {
@@ -1189,18 +1194,28 @@ func TestFocusFollowsModalsAndTab(t *testing.T) {
 	modal := mk(4, driver.KindModal, root)
 	c := mk(5, driver.KindInput, modal)
 	w.checkFocus()
-	if w.focus != nil || w.restore != b.field {
+	if w.focus != nil || !slices.Equal(w.covered, []*view{b}) {
 		t.Fatalf("the modal left the focus at %v", w.focus)
 	}
 	if !w.tab(false) || w.focus != c.field || !w.tab(false) || w.focus != c.field {
 		t.Fatal("Tab left the modal")
 	}
-	w.setFocus(nil)
-	w.restore = b.field
+	// The modal gives the focus back although it moved inside it, a modal over it included.
+	nested := mk(6, driver.KindModal, root)
+	d := mk(7, driver.KindInput, nested)
+	w.checkFocus()
+	if !w.tab(false) || w.focus != d.field {
+		t.Fatal("Tab did not reach the newest modal's field")
+	}
+	nested.ownStyle().Hidden = true
+	w.checkFocus()
+	if w.focus != c.field {
+		t.Fatal("the first modal's field did not get the focus back after the second")
+	}
 	modal.ownStyle().Hidden = true
 	w.checkFocus()
-	if w.focus != b.field {
-		t.Fatal("the field did not get the focus back after the modal")
+	if w.focus != b.field || len(w.covered) != 0 {
+		t.Fatal("the field did not get the focus back after the modals")
 	}
 }
 
@@ -1736,6 +1751,28 @@ func TestStatusAndSearchFieldElements(t *testing.T) {
 	field := &view{kind: driver.KindInput, props: &driver.ViewProps{Role: driver.RoleTextField, Label: "Name"}}
 	if s := e.spec(field); s.control != ctEdit || s.localizedType != "" {
 		t.Errorf("a text field is control %d, type %q", s.control, s.localizedType)
+	}
+}
+
+// A list and its items are UIA's, and a tab panel is a pane that says it is a tab panel in the app's language, as browsers map ARIA's.
+func TestListAndTabPanelElements(t *testing.T) {
+	e := &uiaElement{}
+	text := &view{kind: driver.KindText, plain: "Gum", props: &driver.ViewProps{Role: driver.RoleText}}
+	item := &view{kind: driver.KindView, props: &driver.ViewProps{Role: driver.RoleListItem}, children: []*view{text}}
+	list := &view{kind: driver.KindView, props: &driver.ViewProps{Role: driver.RoleList, Label: "Sweets"}, children: []*view{item}}
+	if s := e.spec(list); s.control != ctList || s.name != "Sweets" || s.selectable {
+		t.Errorf("a list is control %d named %q, selectable %v", s.control, s.name, s.selectable)
+	}
+	if s := e.spec(item); s.control != ctListItem || s.selectable || groups(item.viewProps(), false) {
+		t.Errorf("a list item is control %d, selectable %v, grouping %v", s.control, s.selectable, groups(item.viewProps(), false))
+	}
+	panel := &view{kind: driver.KindView, props: &driver.ViewProps{Role: driver.RoleTabPanel, Label: "Candy"}}
+	if s := e.spec(panel); s.control != ctPane || s.name != "Candy" || s.localizedType != "tab panel" {
+		t.Errorf("a tab panel is control %d named %q, type %q", s.control, s.name, s.localizedType)
+	}
+	chinese := &uiaElement{w: &window{language: "zh-Hans"}}
+	if s := chinese.spec(panel); s.localizedType != "标签页面板" {
+		t.Errorf("in Chinese, a tab panel is type %q", s.localizedType)
 	}
 }
 
@@ -2337,6 +2374,118 @@ func TestBackdropTransformAndTarget(t *testing.T) {
 	}
 }
 
+// TestPreciseScrollAsksWheelActivationOnItsFirstMove checks that a gesture
+// over a view whose WheelActivation tells by direction waits for its first
+// move: one across goes to the view from GestureBegan on, one down to the
+// scroll view around it.
+func TestPreciseScrollAsksWheelActivationOnItsFirstMove(t *testing.T) {
+	var events []driver.Event
+	eng, wheelID := startWheelEngine(t, engine.Options{
+		Event: func(_ uint32, ev driver.Event) { events = append(events, ev) },
+	})
+	visible := driver.ViewStyle{Opacity: 1}
+	size := driver.Size{Width: 300, Height: 300}
+	root := &view{id: wheelID + 1, kind: driver.KindView, style: new(visible), frame: driver.Bounds{Size: size}}
+	list := &view{id: wheelID + 2, kind: driver.KindScroll, parent: root, style: new(visible),
+		frame: driver.Bounds{Size: size}, size: driver.Size{Width: 300, Height: 1000}}
+	row := &view{id: wheelID, kind: driver.KindView, parent: list, style: new(visible),
+		frame: driver.Bounds{Size: size}, events: 1 << driver.EventWheel,
+		props: &driver.ViewProps{WheelActivation: driver.WheelActivation{Source: driver.WheelTouchpad, MinHorizontalRatio: 2.5}}}
+	list.children, root.children = []*view{row}, []*view{list}
+	w := &window{engine: eng, root: root.id, views: placeViews(root, list, row), scale: 1,
+		animator: driver.NewAnimator(func(driver.Event) {}), ticking: true}
+	at := driver.Point{X: 50, Y: 60}
+	turn := func(deltas ...driver.Point) (wheel []driver.Event) {
+		events = nil
+		g := w.beginPreciseScroll(at)
+		for _, d := range deltas {
+			w.stepPreciseScroll(&g, at, d)
+		}
+		w.endPreciseScroll(&g, at)
+		for _, ev := range events {
+			if ev.Kind == driver.EventWheel {
+				wheel = append(wheel, ev)
+			}
+		}
+		return wheel
+	}
+	if got := turn(driver.Point{Y: 30}, driver.Point{X: 40}); len(got) != 0 || list.offset.Y != 30 {
+		t.Fatalf("down: the row got %+v and the list is at %v, want nothing and 30", got, list.offset.Y)
+	}
+	got := turn(driver.Point{}, driver.Point{X: -20, Y: 2}, driver.Point{X: -3, Y: 9})
+	if len(got) != 4 || got[0].Phase != driver.GestureBegan || got[1].Phase != driver.GestureChanged || got[1].Delta.X != 20 ||
+		got[2].Phase != driver.GestureChanged || got[3].Phase != driver.GestureEnded {
+		t.Fatalf("across: the row got %+v, want began, the two moves and ended", got)
+	}
+	if list.offset.Y != 30 {
+		t.Fatalf("across: the list moved to %v", list.offset.Y)
+	}
+}
+
+// TestWheelTakenLatchesDeclinedTouchpadAndHonorsWheelActivation checks the
+// WM_MOUSEWHEEL / WM_MOUSEHWHEEL sub-notch precision-touchpad path: vertical
+// turns over a horizontal-swipe row latch as declined so mid-scroll horizontal
+// finger wobble does not hijack, while a fresh horizontal swipe claims and latches.
+func TestWheelTakenLatchesDeclinedTouchpadAndHonorsWheelActivation(t *testing.T) {
+	var events []driver.Event
+	eng, wheelID := startWheelEngine(t, engine.Options{
+		Event: func(_ uint32, ev driver.Event) {
+			if ev.Kind == driver.EventWheel {
+				events = append(events, ev)
+			}
+		},
+	})
+	visible := driver.ViewStyle{Opacity: 1}
+	size := driver.Size{Width: 300, Height: 300}
+	root := &view{id: wheelID + 1, kind: driver.KindView, style: new(visible), frame: driver.Bounds{Size: size}}
+	row := &view{id: wheelID, kind: driver.KindView, parent: root, style: new(visible),
+		frame: driver.Bounds{Size: size}, events: 1 << driver.EventWheel,
+		props: &driver.ViewProps{WheelActivation: driver.WheelActivation{Source: driver.WheelTouchpad, MinHorizontalRatio: 2.5}}}
+	root.children = []*view{row}
+	w := &window{engine: eng, root: root.id, views: placeViews(root, row), scale: 1,
+		animator: driver.NewAnimator(func(driver.Event) {}), ticking: true}
+	at := driver.Point{X: 50, Y: 60}
+
+	// 1. Discrete mouse wheel tilt (delta=120 -> precise=false) is ignored when Source is WheelTouchpad.
+	if w.wheelTaken(at, 120, true, 0) {
+		t.Fatal("discrete mouse wheel tilt should not be taken when Source is WheelTouchpad")
+	}
+
+	// 2. Vertical sub-notch precision touchpad turn (delta=30, tilt=false) does not match and latches declined,
+	// so a horizontal sub-notch wobble (delta=30, tilt=true) right afterward does NOT hijack.
+	if w.wheelTaken(at, 30, false, 0) {
+		t.Fatal("vertical touchpad turn should pass through")
+	}
+	if !w.wheelLatch.asked || w.wheelLatch.v != nil {
+		t.Fatalf("vertical touchpad turn did not latch declined: %+v", w.wheelLatch)
+	}
+	if w.wheelTaken(at, 30, true, 0) {
+		t.Fatal("horizontal wobble within wheelLatchGap hijacked declined touchpad scroll")
+	}
+
+	// 3. After wheelLatchGap expires, a fresh horizontal touchpad turn claims and latches through vertical drift.
+	w.wheelLatch.at = time.Now().Add(-wheelLatchGap - 10*time.Millisecond)
+	if !w.wheelTaken(at, 30, true, 0) {
+		t.Fatal("fresh horizontal touchpad swipe should be taken")
+	}
+	if !w.wheelTaken(at, 30, false, 0) {
+		t.Fatal("latched touchpad gesture should keep delivering vertical drift to taker")
+	}
+	if len(events) == 0 {
+		t.Fatal("expected wheel events delivered to taker")
+	}
+
+	// 4. Source: WheelNotches takes discrete mouse wheel notches and ignores precision touchpad turns.
+	w.wheelLatch = wheelLatch{}
+	row.props.WheelActivation = driver.WheelActivation{Source: driver.WheelNotches}
+	if w.wheelTaken(at, 30, false, 0) {
+		t.Fatal("precision touchpad turn should not be taken when Source is WheelNotches")
+	}
+	if !w.wheelTaken(at, 120, false, 0) {
+		t.Fatal("discrete mouse wheel notch should be taken when Source is WheelNotches")
+	}
+}
+
 func TestPreciseScrollDeliversTouchpadPhasesToOnWheel(t *testing.T) {
 	var events []driver.Event
 	eng, wheelID := startWheelEngine(t, engine.Options{
@@ -2797,6 +2946,35 @@ func TestWindowDragAtBacktracksPastNonHittingSiblings(t *testing.T) {
 	w.views = append(w.views, floating)
 	if w.windowDragAt(driver.Point{X: 400, Y: 20}) {
 		t.Fatal("windowDragAt(transformed pressable child over title bar) = true, want false")
+	}
+
+	// Only floating panels allow WindowDrag; non-floating and docked panels stay anchored.
+	panel := &window{kind: driver.SurfacePanel, root: 1, views: []*view{nil, root, titleBar, controls, button, title}}
+	if panel.windowDragAt(driver.Point{X: 180, Y: 20}) {
+		t.Fatal("windowDragAt(non-floating panel) = true, want false")
+	}
+	panel.floating = true
+	if !panel.windowDragAt(driver.Point{X: 180, Y: 20}) {
+		t.Fatal("windowDragAt(floating panel) = false, want true")
+	}
+}
+
+// TestWindowDragHonoursTouchResponder checks a touch responder blocks a window drag.
+func TestWindowDragHonoursTouchResponder(t *testing.T) {
+	visible := &driver.ViewStyle{Opacity: 1}
+	root := &view{id: 1, kind: driver.KindView, style: visible,
+		frame: driver.Bounds{Size: driver.Size{Width: 400, Height: 200}},
+		props: &driver.ViewProps{WindowDrag: driver.WindowDragOn}}
+	responder := &view{id: 2, kind: driver.KindView, parent: root, style: visible,
+		frame: driver.Bounds{Origin: driver.Point{X: 100, Y: 0}, Size: driver.Size{Width: 20, Height: 40}},
+		props: &driver.ViewProps{TouchResponder: true}}
+	root.children = []*view{responder}
+	w := &window{root: 1, views: []*view{nil, root, responder}}
+	if w.windowDragAt(driver.Point{X: 110, Y: 20}) {
+		t.Fatal("windowDragAt(touch responder) = true, want false")
+	}
+	if !w.windowDragAt(driver.Point{X: 250, Y: 20}) {
+		t.Fatal("windowDragAt(title bar beside responder) = false, want true")
 	}
 }
 

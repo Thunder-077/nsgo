@@ -1152,8 +1152,11 @@ func (s *surface) canvasNodeKeyDown(e, el js.Value) bool {
 	if cv == nil || n == nil {
 		return false
 	}
-	if n.Disabled || e.Get("isComposing").Bool() {
+	if n.Disabled || composingKey(e) {
 		return true
+	}
+	if keyModifiers(e).HoldsShortcut(false) {
+		return false // a shortcut of the app or the browser
 	}
 	var action string
 	switch e.Get("key").String() {

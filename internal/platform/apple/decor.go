@@ -71,11 +71,12 @@ type decor struct {
 	// (layoutFilters), which a style without them takes off.
 	filtered bool
 	// keyframes is the animation the layer runs, made for a box of
-	// keyframedAt and base opacity keyframedOpacity.
+	// keyframedAt and base opacity keyframedOpacity, begun at keyframedSince on Core Animation's clock.
 	keyframes        driver.KeyframeAnimation
 	keyframed        bool
 	keyframedAt      CGSize
 	keyframedOpacity float32
+	keyframedSince   float64
 	// at is the bounds origin the layers sit at: a scroll view's is its
 	// offset, and the layers stay with the box, not the content.
 	at CGPoint
@@ -327,8 +328,7 @@ func (d *decor) layout(layer objc.ID) {
 	})
 	if d.keyframed && d.keyframedAt != b.Size {
 		// Its steps turn around the center of the old size.
-		d.keyframed = false
-		d.setKeyframes(layer, d.keyframes)
+		d.remakeKeyframes(layer)
 	}
 }
 
@@ -374,14 +374,15 @@ func setCorners(layer objc.ID, r driver.Points, masked uint, continuous bool, w,
 // FitBackdrop lays backdrop, the blur of a view of style vs and size w by
 // h, under the rim, on the view's curve: inside the border by whole points,
 // as a blur on a fraction of a point lands between pixels, the fill closing
-// the seam.
+// the seam. A radius past half its box is held to that, as layers draw it:
+// UIKit's Liquid Glass draws nothing with a larger one.
 func FitBackdrop(backdrop objc.ID, vs *driver.ViewStyle, w, h float64) {
 	in, r := backdropInset(vs)
 	i := float64(in)
 	w, h = max(w-2*i, 0), max(h-2*i, 0)
 	backdrop.Send(selSetFrame, CGRect{Origin: CGPoint{X: i, Y: i}, Size: CGSize{Width: w, Height: h}})
 	layer := backdrop.Send(sel("layer"))
-	setCorners(layer, max(r-in, 0), 1|2|4|8, vs.ContinuousCorners, w, h)
+	setCorners(layer, max(min(r-in, driver.Points(min(w, h)/2)), 0), 1|2|4|8, vs.ContinuousCorners, w, h)
 	layer.Send(selSetMasksToBounds, r > 0)
 }
 
@@ -389,6 +390,12 @@ func FitBackdrop(backdrop objc.ID, vs *driver.ViewStyle, w, h float64) {
 func BackdropRadius(vs *driver.ViewStyle) float64 {
 	in, r := backdropInset(vs)
 	return float64(max(r-in, 0))
+}
+
+// BackdropInset is how far inside its view FitBackdrop lays the backdrop of a view of style vs out.
+func BackdropInset(vs *driver.ViewStyle) float64 {
+	in, _ := backdropInset(vs)
+	return float64(in)
 }
 
 // backdropInset returns how far inside its view a backdrop of style vs lies, whole points inside a rim, and the view's corner radius.
@@ -1020,10 +1027,29 @@ func toCA(m driver.Matrix3D) transform3D {
 // transform and its opacity, so it goes on top of them. The transform's
 // steps turn and scale around the center, wherever the anchor point is.
 func (d *decor) setKeyframes(layer objc.ID, a driver.KeyframeAnimation) {
-	if a.Equal(d.keyframes) && (d.keyframed && d.keyframedOpacity == d.vs.Opacity || !a.Active()) {
+	if a.Equal(d.keyframes) {
+		if d.keyframed && d.keyframedOpacity != d.vs.Opacity {
+			d.remakeKeyframes(layer)
+		}
 		return
 	}
 	d.keyframes = a
+	d.keyframedSince = caCurrentMediaTime()
+	d.addKeyframes(layer, false)
+}
+
+// remakeKeyframes makes the layer's keyframe animation again for its present size and opacity, where it was in time. One that ended stays ended, at its last step when it fills forwards.
+func (d *decor) remakeKeyframes(layer objc.ID) {
+	if total := d.keyframes.TotalDuration(); total > 0 && !d.keyframes.Fill.Forwards() && caCurrentMediaTime()-d.keyframedSince >= total.Seconds() {
+		d.keyframed = false
+		return
+	}
+	d.addKeyframes(layer, true)
+}
+
+// addKeyframes replaces the layer's keyframe animation with d.keyframes, begun at d.keyframedSince when resumed and with this frame otherwise.
+func (d *decor) addKeyframes(layer objc.ID, resumed bool) {
+	a := d.keyframes
 	for _, k := range []string{"transform", "opacity"} {
 		layer.Send(selRemoveAnimation, NSString("nsgo.kf."+k))
 	}
@@ -1072,12 +1098,27 @@ func (d *decor) setKeyframes(layer objc.ID, a driver.KeyframeAnimation) {
 			repeat = float32(a.Iterations)
 		}
 		anim.Send(sel("setRepeatCount:"), repeat)
-		anim.Send(sel("setRemovedOnCompletion:"), a.Iterations > 0)
-		if a.Delay > 0 {
-			anim.Send(sel("setBeginTime:"), caCurrentMediaTime()+a.Delay.Seconds())
+		anim.Send(sel("setRemovedOnCompletion:"), a.Iterations > 0 && !a.Fill.Forwards())
+		anim.Send(sel("setFillMode:"), NSString(caFillMode(a.Fill)))
+		if a.Delay != 0 || resumed {
+			anim.Send(sel("setBeginTime:"), d.keyframedSince+a.Delay.Seconds())
 		}
 		layer.Send(selAddAnimation, anim, NSString("nsgo.kf."+kv.key))
 	}
+}
+
+// caFillMode is the Core Animation fill mode f names. Forwards also
+// needs the animation kept on the layer once it ends.
+func caFillMode(f driver.KeyframeFill) string {
+	switch f {
+	case driver.FillForwards:
+		return "forwards"
+	case driver.FillBackwards:
+		return "backwards"
+	case driver.FillBoth:
+		return "both"
+	}
+	return "removed"
 }
 
 // turnStep is the most degrees a step between two matrices may turn for

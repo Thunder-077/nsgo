@@ -24,9 +24,11 @@ tvOS e i miniprogrammi non hanno viste web: lì `cx.Env().HasWebView()` è false
 ### Permessi e limiti
 
 - **Fotocamera e microfono**: imposta `Media` su `core.WebCamera`, `core.WebMicrophone` o entrambi, e dichiara i permessi in `nsgo.yaml` ([permessi](permissions.md)). Sul web può acquisire solo una pagina di un altro sito, non l’HTML, che si carica senza origine.
+- **Blocco del puntatore**: su macOS, Windows, Linux e sul web una pagina può bloccare il puntatore dopo un clic, come in un browser, per un gioco o un visualizzatore 3D, ed Esc lo rilascia. Le build per il Mac App Store (`nsgo build -channel store`) e iOS lo rifiutano: WebKit lo consente solo tramite un'API privata, che App Review può respingere. Anche la vista web di Android lo rifiuta.
 - **Cosa può caricare una pagina**: `Subresources` limita script, immagini e richieste, come `&core.WebSubresources{Schemes: []string{"data"}}` per HTML che non hai scritto tu.
 - **Dove può andare una pagina**: `AllowNavigation` limita una vista a host come `[]string{"example.com", "*.example.com"}`: la sua sorgente, `Ref.Load` e le pagine a cui naviga al livello superiore. In un ambito con `Access` restringe gli host che l'ambito concede e non li amplia mai; una lista vuota rifiuta ogni pagina web. L'HTML perde un URL di base che la lista esclude, e dove `WebViewCapabilities().FilterNavigation` è false (il web) una sorgente URL fallisce in modo chiuso con `core.ErrWebRestrictionUnsupported`, a meno che la lista non sia `"*"`.
 - **Popup**: `OnOpenWindow` riceve le richieste di nuove finestre; apri l'URL tu stesso o ignorala.
+- **Schermo intero**: una pagina, o un frame con `allow="fullscreen"`, può mostrare un elemento a schermo intero come in un browser, e `OnFullScreenChange` avvisa l'app quando inizia e finisce. macOS e iOS mostrano l'elemento in una finestra propria. Su Windows e Linux la finestra dell'app passa a schermo intero, ma l'elemento riempie solo la vista, quindi fai riempire la finestra alla vista finché non finisce. Android lo rifiuta ([#5707](https://github.com/nsgo-dev/nsgo/issues/5707)).
 - **Download**: `OnDownload` salva i file nella cartella dati dell'app; senza, i download vengono annullati.
 - **Audio**: `Muted` silenzia la pagina.
 - **Layout da telefono**: `Mobile` mostra una pagina come la vedrebbe un telefono, su desktop.

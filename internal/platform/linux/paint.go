@@ -87,6 +87,7 @@ func (w *window) snapshotView(v *view, snap uintptr) {
 		pops++
 	}
 	sh := newShape(s, width, height)
+	sh.scale = w.displayScale()
 	filled := s.Background&0xff != 0 || len(e.Gradients) > 0
 	shadowed := s.ShadowColor&0xff != 0 && (s.ShadowRadius > 0 || s.ShadowOffset != driver.Point{})
 	// A shadow takes the box's shape when the view fills it, else the
@@ -517,9 +518,12 @@ func (w *window) snapshotChildWidget(v *view, c, snap uintptr) {
 		gtkSnapshotRestore(snap)
 		return
 	}
-	if (c == v.entry || c == v.hint) && pangoFontMapReloadFont != nil {
-		w.snapshotEditor(v.widget, c, snap)
-		return
+	if c == v.entry || c == v.hint {
+		spaceEditorAsText(v)
+		if pangoFontMapReloadFont != nil {
+			w.snapshotEditor(v.widget, c, snap)
+			return
+		}
 	}
 	if w.scrollPerf != nil && w.scrollPerf.target == v && w.backdropStop == nil {
 		w.scrollPerf.snaps++

@@ -30,6 +30,11 @@ import (
 type Web struct {
 	// Dispatch reports the web view's events.
 	Dispatch func(driver.Event)
+	// ShowDialog shows the user d over the page and calls answer once with whether they accepted it, and prompt's text. It returns what closes the dialog, or nil, without calling answer, when the user cannot see the page.
+	ShowDialog func(d WebDialog, answer func(ok bool, text string)) (dismiss func())
+	// OpenFiles is ShowDialog for a file input: it answers with an NSArray of file URLs, or 0. Only macOS asks it.
+	OpenFiles func(multiple, directories bool, answer func(urls objc.ID)) (dismiss func())
+	asks      map[*webAsk]struct{} // what the page waits for the user to answer
 
 	holder        objc.ID
 	web           objc.ID
@@ -72,6 +77,8 @@ type Web struct {
 	// staleNav is the in-flight navigation interrupted by renderer termination so
 	// a late finish, commit or failure callback for it is ignored.
 	staleNav objc.ID
+	// fullScreen is whether an element of the page covers the screen, as last reported.
+	fullScreen bool
 }
 
 var (
@@ -137,7 +144,7 @@ func loadWebKit() {
 		}
 	}
 	classWebHandler = RegisterClass("NsgoWebHandler", Class("NSObject"), protocols,
-		[]objc.MethodDef{
+		append(append(webPointerLock(), webDialogMethods(runtime.GOOS == "ios")...), []objc.MethodDef{
 			{Cmd: sel("webView:didStartProvisionalNavigation:"), Fn: func(self objc.ID, _ objc.SEL, _, navigation objc.ID) {
 				if w := webHandlers[self]; w != nil {
 					w.terminated = false
@@ -174,8 +181,12 @@ func loadWebKit() {
 			}},
 			{Cmd: sel("webView:didFailNavigation:withError:"), Fn: failed},
 			{Cmd: sel("webView:didFailProvisionalNavigation:withError:"), Fn: failed},
-			{Cmd: sel("observeValueForKeyPath:ofObject:change:context:"), Fn: func(self objc.ID, _ objc.SEL, _ objc.ID, web objc.ID, _ objc.ID, _ uintptr) {
+			{Cmd: sel("observeValueForKeyPath:ofObject:change:context:"), Fn: func(self objc.ID, _ objc.SEL, key objc.ID, web objc.ID, _ objc.ID, _ uintptr) {
 				if w := webHandlers[self]; w != nil && w.web == web {
+					if GoString(key) == webFullScreenState {
+						w.fullScreenChanged()
+						return
+					}
 					w.queueStateChange()
 				}
 			}},
@@ -424,7 +435,7 @@ func loadWebKit() {
 					w.download(d, dl)
 				}
 			}},
-		})
+		}...))
 }
 
 func appleWebCancellation(domain string, code int) bool {
@@ -662,6 +673,7 @@ func (w *Web) make() {
 	// On macOS, only a script with a WebKit user gesture may request a
 	// new window. iOS already uses this pop-up policy.
 	config.Send(sel("preferences")).Send(sel("setJavaScriptCanOpenWindowsAutomatically:"), false)
+	allowWebFullScreen(config)
 	// WebKit appends the application name to its default user agent after a space, and a view reads it only as it is made; iOS's default name, such as Mobile/15E148, stays before the suffix.
 	if suffix := w.config.UserAgentSuffix; suffix != "" {
 		name := GoString(config.Send(sel("applicationNameForUserAgent")))
@@ -706,6 +718,7 @@ func (w *Web) make() {
 	for _, key := range webStateKeys {
 		w.web.Send(sel("addObserver:forKeyPath:options:context:"), w.handler, NSString(key), uint(0), uintptr(0))
 	}
+	w.observeFullScreen()
 	const flexibleSize = 2 | 16 // width and height, in AppKit and UIKit alike
 	w.web.Send(sel("setAutoresizingMask:"), uint(flexibleSize))
 	// WebKit paints white otherwise; on macOS a page without a
@@ -1051,6 +1064,7 @@ func (w *Web) processGone() {
 	w.loading = 0
 	w.ownNavigation, w.ownStep, w.ownHTMLNav, w.committingOwn = false, "", 0, false
 	w.terminated = true
+	w.endAsks()
 	w.processGen++
 	w.stateQueued = false
 	shown := w.web.Send(sel("URL"))
@@ -1092,6 +1106,7 @@ func (w *Web) close() {
 	w.staleNav = 0
 	w.ownHTMLNav = 0
 	w.loading = 0
+	w.endAsks()
 	// Detach delegate and handler registry before stopLoading so teardown
 	// never dispatches late cancellation, failure, or process-termination events.
 	// make observes the view's state with its handler; a view made elsewhere, as a test's, has neither, and removing an observer never added raises.
@@ -1099,6 +1114,7 @@ func (w *Web) close() {
 		for _, key := range webStateKeys {
 			w.web.Send(sel("removeObserver:forKeyPath:context:"), w.handler, NSString(key), uintptr(0))
 		}
+		w.unobserveFullScreen()
 		delete(webHandlers, w.handler)
 		delete(schemeHandlers, w.handler)
 	}

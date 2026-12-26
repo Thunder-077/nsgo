@@ -88,15 +88,16 @@ type menuParts struct {
 	onPosition            func(core.OverlayPosition)
 	presentation          Presentation
 	noCloseOnPressOutside bool
+	consumeOutsidePress   func() bool
 	// reset, when bumped, closes open submenus of a popup or returns a sheet
 	// to its top level (reopening an already-open ContextMenu at a new point).
 	reset *core.Signal[int]
 }
 
 // menuSurface is a menu while it is open: its popup at anchor, or at
-// point when anchor is nil, or its sheet, with the context its items
+// anchorBounds when anchor is nil, or its sheet, with the context its items
 // read.
-func menuSurface(cx *core.Scope, st *popup, anchor *core.Ref, point *core.Signal[core.Point], p menuParts,
+func menuSurface(cx *core.Scope, st *popup, anchor *core.Ref, anchorBounds func() core.Bounds, p menuParts,
 	level *menuLevel, items []core.Node) core.Node {
 	onSheet := p.presentation == PresentSheet
 	path := core.NewSignalFunc(cx, []int(nil), slices.Equal)
@@ -150,17 +151,29 @@ func menuSurface(cx *core.Scope, st *popup, anchor *core.Ref, point *core.Signal
 		openSub.Set(0)
 		menuKey.Provide(cx, ctx)
 		onSheetKey.Provide(cx, false)
-		o, popup := heldToRoom(core.Overlay{
+		outside := func() { st.cancel(ReasonPressOutside, p.noCloseOnPressOutside) }
+		consumeOutside := !p.noCloseOnPressOutside && p.consumeOutsidePress != nil && core.Untracked(cx, p.consumeOutsidePress)
+		baseOverlay := core.Overlay{
 			Anchor: anchor, AnchorContent: anchor != nil, Placement: p.placement, Align: p.align, Offset: p.offset, Margin: p.margin,
 			Children: items, Role: core.RoleMenu, Label: p.label, TestID: p.testID, OnPosition: p.onPosition, Ref: level.panel,
-			OnPressOutside: func(core.Point) { st.cancel(ReasonPressOutside, p.noCloseOnPressOutside) },
-			OnCancel:       cancel,
-		}, p.popup, level)
+			OnCancel: cancel,
+		}
+		if !consumeOutside {
+			baseOverlay.OnPressOutside = func(core.Point) { outside() }
+		}
+		o, popup := heldToRoom(baseOverlay, p.popup, level)
 		o = m.overlay(o, popup)
 		if anchor == nil {
-			o.AnchorBounds = func() core.Bounds { return core.Bounds{Origin: point.Get()} }
+			o.AnchorBounds = anchorBounds
 		}
 		level.opened(cx)
+		if consumeOutside {
+			return core.Group{
+				core.Show{When: st.open, Then: func(*core.Scope) core.Node { return touchBackdrop(outside) }},
+				o,
+				level.keys(st.open),
+			}
+		}
 		return core.Group{o, level.keys(st.open)}
 	}}
 }
@@ -190,6 +203,10 @@ type Menu struct {
 	// OnCancel still hears them. A menu presented as a sheet still closes on
 	// backdrop presses.
 	NoCloseOnPressOutside bool
+	// ConsumeOutsidePress, when it returns true (and NoCloseOnPressOutside is
+	// false), places a transparent backdrop behind a popup menu so a press
+	// outside closes the menu and does not reach what is underneath.
+	ConsumeOutsidePress func() bool
 
 	Class     string // the trigger's
 	Style     core.Style
@@ -215,9 +232,10 @@ type Menu struct {
 	Label     string
 	LabelFunc func() string
 	TestID    string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // Render implements core.Node.
@@ -232,7 +250,7 @@ func (m Menu) Render(cx *core.Scope) core.Node {
 	}
 	around := popupBar(cx)
 	return core.Group{
-		barTrigger(cx, around, core.View{Ref: anchor, Class: m.Class, Style: m.Style, StyleFunc: m.StyleFunc, Label: m.Label, LabelFunc: m.LabelFunc, TestID: m.TestID, OnLayout: m.OnLayout, Tooltip: m.Tooltip, Role: core.RoleButton,
+		barTrigger(cx, around, core.View{Ref: anchor, Class: m.Class, Style: m.Style, StyleFunc: m.StyleFunc, Label: m.Label, LabelFunc: m.LabelFunc, TestID: m.TestID, OnLayout: m.OnLayout, OnFocusIn: m.OnFocusIn, OnFocusOut: m.OnFocusOut, Tooltip: m.Tooltip, Role: core.RoleButton,
 			Expanded: st.open, ShowsExpanded: true,
 			OnPress: func(e core.PressEvent) {
 				// The keyboard's opening focuses the first item.
@@ -244,6 +262,7 @@ func (m Menu) Render(cx *core.Scope) core.Node {
 		menuSurface(cx, st, anchor, nil, menuParts{placement: m.Placement, align: align, offset: m.Offset, margin: m.Margin, onPosition: m.OnPosition,
 			presentation:          m.Presentation,
 			noCloseOnPressOutside: m.NoCloseOnPressOutside,
+			consumeOutsidePress:   m.ConsumeOutsidePress,
 			popup:                 parts.Of(m.PopupClass, m.PopupStyle, m.PopupStyleFunc),
 			backdrop:              parts.Of(m.BackdropClass, m.BackdropStyle, m.BackdropStyleFunc),
 			starting:              parts.Part{Class: m.StartingClass, Style: m.StartingStyle},
@@ -278,9 +297,10 @@ type MenuItem struct {
 	Label          string
 	LabelFunc      func() string
 	TestID         string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // Render implements core.Node.
@@ -311,7 +331,7 @@ func (i MenuItem) Render(cx *core.Scope) core.Node {
 		item = menu.keys.add(cx, ref, i.Disabled, nil)
 	}
 	return core.View{Ref: ref, Class: i.Class, Style: i.Style, StyleFunc: merged(i.StyleFunc, menu.hiddenUnlessShown()),
-		Role: role, Label: i.Label, LabelFunc: i.LabelFunc, TestID: i.TestID, OnLayout: i.OnLayout, Tooltip: i.Tooltip, Disabled: i.Disabled, Checked: i.Checked, Children: children,
+		Role: role, Label: i.Label, LabelFunc: i.LabelFunc, TestID: i.TestID, OnLayout: i.OnLayout, OnFocusIn: i.OnFocusIn, OnFocusOut: i.OnFocusOut, Tooltip: i.Tooltip, Disabled: i.Disabled, Checked: i.Checked, Children: children,
 		// Over another item, a submenu of its level closes, and the keys
 		// go on from this one.
 		OnMouseEnter: func(core.MouseEvent) {
@@ -354,14 +374,15 @@ type MenuSeparator struct {
 	Style     core.Style
 	StyleFunc func() core.Style
 	TestID    string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // Render implements core.Node.
 func (s MenuSeparator) Render(cx *core.Scope) core.Node {
 	menu := menuKey.Use(cx)
 	return core.View{Class: s.Class, Style: s.Style, StyleFunc: merged(s.StyleFunc, menu.hiddenUnlessShown()), NoFocus: true,
-		TestID: s.TestID, OnLayout: s.OnLayout, Tooltip: s.Tooltip}
+		TestID: s.TestID, OnLayout: s.OnLayout, OnFocusIn: s.OnFocusIn, OnFocusOut: s.OnFocusOut, Tooltip: s.Tooltip}
 }

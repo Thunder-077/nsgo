@@ -206,6 +206,35 @@ func TestBlurWindowReleasesNamedAndPhysicalKeys(t *testing.T) {
 	}
 }
 
+// BlurWindow reports the app inactive headless, as the web and the desktops report a window that lost the focus, and FocusWindow active again, the rest of the environment kept (#5379).
+func TestBlurWindowReportsTheAppInactive(t *testing.T) {
+	if Target() != "" {
+		t.Skip("checks the headless model")
+	}
+	var env *core.Env
+	app := Start(t, func(cx *core.Scope) core.Node {
+		env = cx.Env()
+		return core.Text{ContentFunc: func() string { return env.Lifecycle().String() }, TestID: "lifecycle"}
+	}, Environment(core.Environment{OS: core.OSWeb, Idiom: core.IdiomDesktop, Dark: true}))
+	app.BlurWindow()
+	if got := app.Find("id:lifecycle").Text; env.Lifecycle() != core.LifecycleInactive || got != "inactive" || !env.Dark() || env.OS() != core.OSWeb {
+		t.Fatalf("after BlurWindow: lifecycle %v, shown %q, dark %v, OS %v; want inactive with the rest kept", env.Lifecycle(), got, env.Dark(), env.OS())
+	}
+	app.FocusWindow()
+	if got := app.Find("id:lifecycle").Text; env.Lifecycle() != core.LifecycleActive || got != "active" || !env.Dark() || env.OS() != core.OSWeb {
+		t.Fatalf("after FocusWindow: lifecycle %v, shown %q, dark %v, OS %v; want active with the rest kept", env.Lifecycle(), got, env.Dark(), env.OS())
+	}
+	app.SetEnvironment(core.Environment{OS: core.OSWeb, Idiom: core.IdiomDesktop, Lifecycle: core.LifecycleBackground})
+	app.BlurWindow()
+	if env.Lifecycle() != core.LifecycleBackground {
+		t.Fatalf("BlurWindow moved a hidden app to %v; want it kept in the background", env.Lifecycle())
+	}
+	app.FocusWindow()
+	if env.Lifecycle() != core.LifecycleBackground {
+		t.Fatalf("FocusWindow moved a hidden app to %v; want it kept in the background", env.Lifecycle())
+	}
+}
+
 // TestKeysDownHearsKeysNoViewHears holds the keys a frame loop reads to follow KeyDown and KeyUp with no view that hears keys focused, once a read asked for every key, and to leave out those typed into a field (#1046).
 func TestKeysDownHearsKeysNoViewHears(t *testing.T) {
 	var held string
@@ -1040,6 +1069,26 @@ func TestModifiedPressKeepsItsSpanModifiers(t *testing.T) {
 	}
 }
 
+func TestPressAtReachesTheSpanUnderThePoint(t *testing.T) {
+	link, text := 0, 0
+	app := Start(t, func(*core.Scope) core.Node {
+		return core.Text{TestID: "note", OnPress: func(core.PressEvent) { text++ }, Spans: []core.Span{
+			{Content: "link", OnPress: func(core.PressEvent) { link++ }}, {Content: " and more"},
+		}}
+	}, Size(300, 100))
+	v := app.Find("id:note")
+	in, _ := v.charPoint(1)
+	after, _ := v.charPoint(len("link and"))
+	app.PressAt("id:note", in)
+	if link != 1 || text != 0 {
+		t.Fatalf("a press on the link: link %d, text %d", link, text)
+	}
+	app.PressAt("id:note", after)
+	if link != 1 || text != 1 {
+		t.Fatalf("a press beside the link: link %d, text %d", link, text)
+	}
+}
+
 func TestTabMovesTheFocusBetweenPressablesAndFields(t *testing.T) {
 	var log []string
 	button := func(name string, noFocus bool) core.Node {
@@ -1527,6 +1576,48 @@ func TestPicksRecordTheirHints(t *testing.T) {
 	}
 }
 
+func TestPickMediaRecordsOptionsAndReturnsFiles(t *testing.T) {
+	if Target() != "" {
+		t.Skip("checks the headless model")
+	}
+	clip := filepath.Join(t.TempDir(), "clip.mp4")
+	if err := os.WriteFile(clip, []byte("ftypisom"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var got []core.File
+	var pickErr error
+	app := Start(t, func(cx *core.Scope) core.Node {
+		return core.View{TestID: "pick", Style: core.Style{Height: core.Pt(20)}, OnPress: func(core.PressEvent) {
+			cx.PickMedia(core.PickMediaOptions{
+				Kind:     core.MediaVideos,
+				Multiple: true,
+				Limit:    3,
+				Title:    "Choose videos",
+				Button:   "Import",
+				Start:    "/movies",
+			}, func(files []core.File, err error) {
+				got, pickErr = files, err
+			})
+		}}
+	})
+	app.PickMedia = func(r MediaPick) []core.File {
+		return []core.File{{Name: "clip.mp4", Path: clip, Temporary: true}}
+	}
+	app.Press("id:pick")
+	if pickErr != nil {
+		t.Fatalf("PickMedia error: %v", pickErr)
+	}
+	if len(app.MediaPicks) != 1 {
+		t.Fatalf("recorded %d media picks, want 1", len(app.MediaPicks))
+	}
+	if m := app.MediaPicks[0]; m.Kind != core.MediaVideos || m.Limit != 3 || m.Title != "Choose videos" || m.Button != "Import" || m.Start != "/movies" {
+		t.Errorf("media pick = %+v, want videos/3/Choose videos/Import//movies", m)
+	}
+	if len(got) != 1 || got[0].Name != "clip.mp4" || got[0].Path != clip || !got[0].Temporary {
+		t.Fatalf("picked files = %+v", got)
+	}
+}
+
 func TestPersistentDirectoryLifecycle(t *testing.T) {
 	if Target() != "" {
 		t.Skip("checks the headless model")
@@ -1666,19 +1757,21 @@ func TestFileSaveRecordsRequestBytes(t *testing.T) {
 	data := []byte("original")
 	app := Start(t, func(cx *core.Scope) core.Node {
 		return core.View{TestID: "save", Style: core.Style{Height: core.Pt(20)}, OnPress: func(core.PressEvent) {
-			cx.SaveFile(core.SaveOptions{Name: "report.txt", Data: data}, nil)
+			cx.SaveFile(core.SaveOptions{Name: "report.txt", Data: data, Types: []string{"txt", ".md"}, TypesName: "Notes"}, nil)
 		}}
 	})
 	path := filepath.Join(t.TempDir(), "report.txt")
 	app.SaveFile = func(r FileSave) string {
-		if r.Name != "report.txt" || r.MIME != "text/plain" || string(r.Data) != "original" {
+		if r.Name != "report.txt" || r.MIME != "text/plain" || string(r.Data) != "original" ||
+			r.TypesName != "Notes" || !slices.Equal(r.Types, []string{".txt", ".md"}) {
 			t.Fatalf("save request = %+v", r)
 		}
 		return path
 	}
 	app.Press("id:save")
 	copy(data, "modified")
-	if len(app.Saves) != 1 || string(app.Saves[0].Data) != "original" {
+	if len(app.Saves) != 1 || string(app.Saves[0].Data) != "original" ||
+		app.Saves[0].TypesName != "Notes" || !slices.Equal(app.Saves[0].Types, []string{".txt", ".md"}) {
 		t.Fatalf("recorded saves = %+v", app.Saves)
 	}
 	if got, err := os.ReadFile(path); err != nil || string(got) != "original" {
@@ -2428,4 +2521,56 @@ func TestResponderBlockNativeSuppressesEnclosingPan(t *testing.T) {
 			t.Fatalf("responder's own OnPan phases = %v, want GestureBegan ... GestureEnded", innerPan)
 		}
 	})
+}
+
+func TestPressEventPointerAndMobileHoverDefaults(t *testing.T) {
+	var events []core.PressEvent
+	var hovered core.MouseEvent
+	build := func(*core.Scope) core.Node {
+		return core.View{
+			TestID:       "btn",
+			Focusable:    func() bool { return true },
+			Style:        core.Style{Width: core.Pt(100), Height: core.Pt(40)},
+			OnPressDown:  func(e core.PressEvent) { events = append(events, e) },
+			OnPressUp:    func(e core.PressEvent) { events = append(events, e) },
+			OnPress:      func(e core.PressEvent) { events = append(events, e) },
+			OnLongPress:  func(e core.PressEvent) { events = append(events, e) },
+			OnMouseEnter: func(e core.MouseEvent) { hovered = e },
+		}
+	}
+
+	// Desktop: Press reports PointerMouse; keyboard Return activation leaves Pointer unknown.
+	desktop := Start(t, build, Environment(core.Environment{Idiom: core.IdiomDesktop, OS: core.OSLinux}))
+	desktop.Press("id:btn")
+	if len(events) != 3 || events[0].Pointer != core.PointerMouse || events[1].Pointer != core.PointerMouse || events[2].Pointer != core.PointerMouse {
+		t.Fatalf("desktop Press events = %+v, want all PointerMouse", events)
+	}
+	events = nil
+	desktop.Key("tab")
+	desktop.Key("enter")
+	if len(events) != 3 || events[2].Pointer != core.PointerUnknown || !events[2].Keyboard {
+		t.Fatalf("keyboard activation events = %+v, want PointerUnknown and Keyboard=true", events)
+	}
+
+	// Phone/tablet: Press reports PointerTouch, TouchWith(PointerPen) reports PointerPen,
+	// and Hover still defaults MouseEvent.Pointer to PointerMouse.
+	events = nil
+	mobile := Start(t, build, Environment(core.Environment{Idiom: core.IdiomPhone, OS: core.OSAndroid}))
+	mobile.Press("id:btn")
+	if len(events) != 3 || events[2].Pointer != core.PointerTouch {
+		t.Fatalf("mobile Press events = %+v, want PointerTouch", events)
+	}
+	events = nil
+	pen := mobile.TouchWith("id:btn", core.Point{X: 20, Y: 20}, core.PointerState{Pointer: core.PointerPen, Pressure: 0.6})
+	pen.Hold(600 * time.Millisecond)
+	pen.LiftAt(core.Point{X: 20, Y: 20})
+	for i, ev := range events {
+		if ev.Pointer != core.PointerPen {
+			t.Fatalf("pen event[%d] Pointer = %v, want PointerPen", i, ev.Pointer)
+		}
+	}
+	mobile.Hover("id:btn")
+	if hovered.Pointer != core.PointerMouse {
+		t.Fatalf("mobile Hover MouseEvent.Pointer = %v, want PointerMouse", hovered.Pointer)
+	}
 }

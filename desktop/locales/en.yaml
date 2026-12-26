@@ -151,12 +151,24 @@ services:
 help:
   message: "Help"
   description: The title of the menu of the help items.
+file:
+  message: "File"
+  description: The title of the menu of the items that create, open and close documents or windows.
+view:
+  message: "View"
+  description: The title of the menu of the items that change what the window shows.
+speech:
+  message: "Speech"
+  description: The title of the Edit menu's submenu of the Start Speaking and Stop Speaking items.
 roleLink:
   message: "link"
   description: What Android's screen reader announces a link as.
 roleTab:
   message: "tab"
   description: What Android's screen reader announces a tab of a tab list as.
+roleTabPanel:
+  message: "tab panel"
+  description: What Windows' screen readers announce the content a tab shows as, in place of a pane.
 roleSearchBox:
   message: "search box"
   description: What Android's and Windows' screen readers announce a search field as, in place of a text field.

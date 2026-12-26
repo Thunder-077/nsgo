@@ -13,7 +13,7 @@ import (
 
 // KeyEvent is a key going down on a hardware keyboard while a view has the keyboard focus (View.OnKeyDown), or coming up after it went down there (View.OnKeyUp).
 type KeyEvent struct {
-	// Key names the key as OnKey does, without modifiers: "k", "1", "space", "enter", "f5", "left", "escape"; a modifier pressed alone is "shift", "ctrl", "alt" or "meta", which is Command on macOS and the Windows or Super key elsewhere. A letter or a digit is the one the keyboard layout types unshifted.
+	// Key names the key as OnKey does, without modifiers: "k", "1", "space", "enter", "f5", "left", "escape"; a modifier pressed alone is "shift", "ctrl", "alt" or "meta", which is Command on macOS and the Windows or Super key elsewhere. A letter or a digit is the one the keyboard layout types unshifted: the key at KeyC is "с" on a Russian layout, where Code tells the position. Where the platform does not say what the layout types while Option or AltGr is held, as browsers do not, it is the US keyboard's at that position.
 	Key string
 	// Code identifies the physical position as KeyboardEvent.code does, such as KeyW, ArrowLeft or ShiftRight. It is empty when unavailable.
 	Code string
@@ -653,8 +653,10 @@ func (cx *Scope) OnBackPressWith(fn func() bool, opts BackOptions) {
 	}
 	b := &backHandler{owner: owner, within: confinement(owner), fn: fn, preview: opts.Preview, previewed: opts.Previewed, onProgress: opts.OnProgress, takes: opts.Takes}
 	t.backs = append(t.backs, b)
+	t.backPlaces = nil
 	b.owner.addCleanup(func() {
 		t.backs = slices.DeleteFunc(t.backs, func(o *backHandler) bool { return o == b })
+		t.backPlaces = nil
 		if t.previewing == b {
 			t.previewing, t.previewed = nil, 0
 		}
@@ -814,7 +816,7 @@ const (
 	viewCovered
 )
 
-// keyPlaces finds where the owners of the views show. A view shows when the root view holds it, through the places of Holders, and neither it nor a view around it is DisplayNone (a stack's screen below the top, a Suspense's waiting content) or a modal dismissed. A modal covers what shows outside it; nothing covers the topmost modal, nor a Topmost overlay of a host from the root view to it, which shows above that host's modals.
+// keyPlaces finds where the owners of the views show. A view shows when the root view holds it, through the places of Holders, and neither it nor a view around it is DisplayNone (a stack's screen below the top, a Suspense's waiting content) or a modal dismissed. A region, such as an Each's row, shows unless all it holds is hidden. A modal covers what shows outside it; nothing covers the topmost modal, nor a Topmost overlay of a host from the root view to it, which shows above that host's modals.
 func (t *Tree) keyPlaces() *keyPlaces {
 	return t.keyPlacesOf(0)
 }
@@ -824,6 +826,8 @@ func (t *Tree) keyPlaces() *keyPlaces {
 func (t *Tree) markKeyPlaces() (round uint64, mark func(*Scope)) {
 	t.keyMarks++
 	round = t.keyMarks
+	// The marks tell which scopes backPlaces reads (invalidateBackPlacesFor).
+	t.backPlaces = nil
 	return round, func(s *Scope) { s.keyMark = round }
 }
 
@@ -854,13 +858,26 @@ func (t *Tree) keyPlacesOf(round uint64) *keyPlaces {
 	}
 	top := hosts[len(hosts)-1]
 	p.modal = len(hosts) > 1
-	var walk func(n *node, above bool)
-	walk = func(n *node, above bool) {
+	// walk reports whether n shows.
+	var walk func(n *node, above bool) bool
+	walk = func(n *node, above bool) bool {
 		if n.deleted || n.style.Display == DisplayNone || n.hoist != nil && n.hoist.dismissed || n.screen != nil && n.screen.under {
-			return
+			return false
 		}
-		if n == top || n.hoist != nil && n.hoist.topmost() && slices.Contains(hosts, n.hoist.host) {
+		if n == top || n.hoist != nil && slices.ContainsFunc(hosts[1:], func(m *node) bool { return aboveModal(n, m) }) {
 			above = true
+		}
+		hidden, shown := false, false
+		for _, c := range n.children {
+			if walk(c, above) {
+				shown = true
+			} else if !c.deleted {
+				hidden = true
+			}
+		}
+		// A region is no view: it is hidden with its content, as an Each's row is whose screen another covers.
+		if n.kind == 0 && hidden && !shown {
+			return false
 		}
 		if wants(n.owner) {
 			f := p.of[n.owner] | ownsView | viewShown
@@ -869,9 +886,7 @@ func (t *Tree) keyPlacesOf(round uint64) *keyPlaces {
 			}
 			p.of[n.owner] = f
 		}
-		for _, c := range n.children {
-			walk(c, above)
-		}
+		return true
 	}
 	walk(t.view, len(hosts) == 1)
 	return p
@@ -887,18 +902,20 @@ func (p *keyPlaces) shows(o *Scope, overModals bool) bool {
 	return true
 }
 
-// pressKey runs the binding the platform matched a press to (EventKey), by its ID: never another in its place, though a binding of the same key may have come or gone since, as IDs are not reused. It is checked again, as the platform may have matched the press by a keymap the focus or the views have since left; then nothing runs.
-func (t *Tree) pressKey(id uint32) {
+// pressKey runs the binding the platform matched a press to (EventKey), by its ID: never another in its place, though a binding of the same key may have come or gone since, as IDs are not reused. It is checked again, as the platform may have matched the press by a keymap the focus or the views have since left; then nothing runs. It reports whether the binding ran.
+func (t *Tree) pressKey(id uint32) bool {
 	if id == 0 {
-		return
+		return false
 	}
 	i := slices.IndexFunc(t.keys, func(b *keyBinding) bool { return b.ID == id })
 	if i < 0 {
-		return
+		return false
 	}
 	if b := t.keys[i]; t.keyActive(b, t.keyPlaces()) {
 		t.within(b.owner, b.fn)
+		return true
 	}
+	return false
 }
 
 // EditsText reports whether a text input with the keyboard focus uses the normalized key itself: keys that type, move the caret or delete, and select all, cut, copy, paste, undo, redo and paste and match style. Other command chords with shift or alt, such as mod+shift+a, are the app's. For a multi-stroke shortcut it inspects the first stroke. A binding of it fires in text inputs only with KeyAlways.

@@ -19,8 +19,9 @@ const (
 	pangoAlignCenter = 1
 	pangoAlignRight  = 2
 
-	pangoDirectionLTR = 0
-	pangoDirectionRTL = 1
+	pangoDirectionLTR     = 0
+	pangoDirectionRTL     = 1
+	pangoDirectionNeutral = 6
 
 	pangoWrapWord     = 0
 	pangoWrapChar     = 1
@@ -128,9 +129,10 @@ type pangoGlyphString struct {
 }
 
 type pangoGlyphItem struct {
-	_      structs.HostLayout
-	item   *pangoItem
-	glyphs *pangoGlyphString
+	_       structs.HostLayout
+	item    *pangoItem
+	glyphs  *pangoGlyphString
+	yOffset int32 // up from the line's baseline
 }
 
 // shapedRun is one shaped Pango glyph run ready to become a GskTextNode on the
@@ -491,8 +493,30 @@ func applyLayout(l uintptr, s *textSource, width driver.Points, drawn bool) {
 			mode = pangoEllipsizeMiddle
 		}
 		pangoLayoutSetEllipsize(l, mode)
-		pangoLayoutSetHeight(l, -int32(s.maxLines))
+		limitLines(l, s)
 	}
+}
+
+// limitLines caps l at s.maxLines lines in all. Pango counts a negative
+// height per paragraph, so a text of several paragraphs would keep that
+// many lines of each; past the limit, a positive height ending halfway
+// into the line after the last kept one cuts the layout as a whole, and
+// Pango ellipsizes the last line that fits. It runs again whenever l's
+// width changes, as the lines it keeps depend on it.
+func limitLines(l uintptr, s *textSource) {
+	n := int32(s.maxLines)
+	pangoLayoutSetHeight(l, -n)
+	if pangoLayoutGetLineCount(l) <= n {
+		return
+	}
+	iter := pangoLayoutGetIter(l)
+	defer pangoLayoutIterFree(iter)
+	var ink, logical pangoRectangle
+	for range n - 1 {
+		pangoLayoutIterNextLine(iter)
+	}
+	pangoLayoutIterGetLineExtents(iter, &ink, &logical)
+	pangoLayoutSetHeight(l, logical.Y+logical.Height+logical.Height/2)
 }
 
 // pangoWidth is the width Pango wraps and ellipsizes s at: none for a
@@ -620,7 +644,7 @@ func addStyle(list uintptr, text string, start, end int, s driver.TextStyle, ui 
 	if s.BaselineShift != 0 {
 		add(pangoAttrRiseNew(toPango(s.BaselineShift)))
 	}
-	if s.LineHeight > 0 {
+	if s.LineHeight > 0 && pangoAttrLineHeightAbsoluteNew != nil {
 		from := start
 		for _, h := range append(holes, [2]int{end, end}) {
 			to := min(max(h[0], from), end)
@@ -670,7 +694,11 @@ func (p *preparedText) measureLocked(width driver.Points) driver.Size {
 		p.layout = newLayout(p.w.measureContext(p.style.RTL), &p.textSource, width)
 	} else {
 		pangoLayoutSetWidth(p.layout, limit)
+		if p.maxLines > 0 {
+			limitLines(p.layout, &p.textSource)
+		}
 	}
+	alignRuns(p.layout, &p.textSource)
 	var w, h int32
 	pangoLayoutGetSize(p.layout, &w, &h)
 	if spaced := p.spacedWidth(limit); spaced > w {
@@ -997,10 +1025,7 @@ func (p *preparedText) placeRuns(l *textLayout) {
 	if p.text == "" || p.hasHidden() || p.pangoDecorated() || (p.maxLines > 0 && p.ellipsize == driver.EllipsizeClip) {
 		return
 	}
-	const (
-		pangoAnalysisFlagIsEllipsis = 1 << 1
-		pangoGlyphVisAttrMask       = 0b11
-	)
+	const pangoGlyphVisAttrMask = 0b11
 	iter := pangoLayoutGetIter(p.layout)
 	defer pangoLayoutIterFree(iter)
 	for more := true; more; more = pangoLayoutIterNextRun(iter) != 0 {
@@ -1013,7 +1038,7 @@ func (p *preparedText) placeRuns(l *textLayout) {
 			continue
 		}
 		offset, length := int(gi.item.offset), int(gi.item.length)
-		ellipsis := gi.item.analysis.flags&pangoAnalysisFlagIsEllipsis != 0
+		ellipsis := gi.item.analysis.flags&pangoAnalysisIsEllipsis != 0
 		if !ellipsis && p.isAttachment(offset, length) {
 			continue
 		}
@@ -1044,7 +1069,7 @@ func (p *preparedText) placeRuns(l *textLayout) {
 		}
 		var logical pangoRectangle
 		pangoLayoutIterGetRunExtents(iter, nil, &logical)
-		baseline := pangoLayoutIterGetBaseline(iter)
+		baseline := runBaseline(iter)
 		color := style.Color
 		if color&0xff == 0 {
 			continue
@@ -1123,6 +1148,7 @@ func (l *textLayout) caretLinesLocked(w *window) driver.CaretLayout {
 	pl := pangoLayoutNew(w.measureContext(l.style.RTL))
 	defer gObjectUnref(pl)
 	applyLayout(pl, &l.textSource, l.width, true)
+	alignRuns(pl, &l.textSource)
 	text := l.text
 	units := make([]int, len(text)+1) // UTF-16 offsets by byte offset
 	for k, r := range text {
@@ -1644,13 +1670,12 @@ func (p *preparedText) Release() {
 
 // ensure makes the PangoLayout the main thread draws, once, within cr.
 func (l *textLayout) ensure(cr uintptr) {
-	if l.layout != 0 {
-		pangoCairoUpdateLayout(cr, l.layout)
-		return
+	if l.layout == 0 {
+		l.layout = pangoCairoCreateLayout(cr)
+		applyLayout(l.layout, &l.textSource, l.width, true)
 	}
-	l.layout = pangoCairoCreateLayout(cr)
-	applyLayout(l.layout, &l.textSource, l.width, true)
 	pangoCairoUpdateLayout(cr, l.layout)
+	alignRuns(l.layout, &l.textSource)
 }
 
 // snapshotBackgrounds paints the span boxes before the selection.
@@ -1878,10 +1903,8 @@ func (l *textLayout) maskNode(x, y driver.Points) uintptr {
 			src.spans[i].Style = maskStyle(src.spans[i].Style)
 		}
 	}
-	layout := pangoCairoCreateLayout(scratchCairo())
-	applyLayout(layout, &src, l.width, true)
-	pangoCairoUpdateLayout(scratchCairo(), layout)
-	ml := &textLayout{textSource: src, width: l.width, height: l.height, layout: layout}
+	ml := &textLayout{textSource: src, width: l.width, height: l.height}
+	ml.ensure(scratchCairo())
 	snap := gtkSnapshotNew()
 	if src.hasHidden() {
 		// Draw the visible runs only, as the text itself does.
@@ -1896,13 +1919,13 @@ func (l *textLayout) maskNode(x, y driver.Points) uintptr {
 			gtkSnapshotTranslate(snap, &pt)
 		}
 		black := gdkRGBA{a: 1}
-		gtkSnapshotAppendLayout(snap, layout, &black)
+		gtkSnapshotAppendLayout(snap, ml.layout, &black)
 		if x != 0 || y != 0 {
 			gtkSnapshotRestore(snap)
 		}
 	}
 	node := gtkSnapshotFreeToNode(snap)
-	gObjectUnref(layout)
+	gObjectUnref(ml.layout)
 	l.mask, l.maskX, l.maskY, l.maskReady = node, x, y, true
 	return node
 }
@@ -2008,16 +2031,15 @@ func (l *textLayout) drawRuns(cr uintptr, x, y driver.Points) {
 	cText := pangoLayoutGetText(l.layout)
 	iter := pangoLayoutGetIter(l.layout)
 	defer pangoLayoutIterFree(iter)
-	const isEllipsis = 1 << 2 // PANGO_ANALYSIS_FLAG_IS_ELLIPSIS
 	for {
 		if run := pangoLayoutIterGetRun(iter); run != 0 {
 			item := *(**pangoItem)(cPointer(run))
 			offset, length := int(item.offset), int(item.length)
-			ellipsis := item.analysis.flags&isEllipsis != 0
+			ellipsis := item.analysis.flags&pangoAnalysisIsEllipsis != 0
 			if ellipsis || (!l.isHidden(offset) && !l.isAttachment(offset, length)) {
 				var logical pangoRectangle
 				pangoLayoutIterGetRunExtents(iter, nil, &logical)
-				baseline := pangoLayoutIterGetBaseline(iter)
+				baseline := runBaseline(iter)
 				color := l.style.Color
 				if !ellipsis {
 					color = l.styleAt(offset).Color

@@ -208,8 +208,8 @@ type canvasState struct {
 	shadow               driver.DrawOp // DrawShadow, or zero for none
 }
 
-// cachedPangoFont holds a PangoFontDescription and optional PangoAttrList
-// cached for one driver.FontKey across a single canvasPlayer replay.
+// cachedPangoFont holds a PangoFontDescription and the PangoAttrList of what
+// it cannot carry, the language and OpenType features, cached for one driver.FontKey across a single canvasPlayer replay.
 type cachedPangoFont struct {
 	desc  uintptr
 	attrs uintptr
@@ -228,8 +228,10 @@ type canvasPlayer struct {
 	textContext      uintptr
 	resolveImage     func(driver.ImageSource) *imageSlot
 	resolveOffscreen func(*driver.OffscreenCanvas) *offscreenEntry
+	fail             func(error) // fails a windowless render
 	st               canvasState
 	stack            []canvasState
+	dither           bool // the op playing is dithered (canvasdither.go)
 	waited           bool
 	pathNonEmpty     bool
 	uiFamily         string
@@ -316,6 +318,7 @@ func (w *window) playCanvasOps(v *view, d *driver.Drawing, cr uintptr, r rect, o
 
 func (p *canvasPlayer) play(op *driver.DrawOp) {
 	cr := p.cr
+	p.dither = op.Dither()
 	f := func(v float32) float64 { return float64(v) }
 	switch op.Kind {
 	case driver.DrawSave:
@@ -334,7 +337,7 @@ func (p *canvasPlayer) play(op *driver.DrawOp) {
 			cairoScale(cr, f(op.X), f(op.Y))
 		}
 	case driver.DrawRotate:
-		cairoRotate(cr, f(op.A))
+		cairoRotate(cr, f(op.A()))
 	case driver.DrawTransform:
 		m := cairoMatrix{f(op.X1), f(op.Y1), f(op.X2), f(op.Y2), f(op.X), f(op.Y)}
 		if _, ok := m.invert(); ok {
@@ -365,16 +368,16 @@ func (p *canvasPlayer) play(op *driver.DrawOp) {
 		cairoCurveTo(cr, f(op.X1), f(op.Y1), f(op.X2), f(op.Y2), f(op.X), f(op.Y))
 		p.pathNonEmpty = true
 	case driver.DrawArc:
-		r := max(f(op.R), 0)
-		a0, a1 := f(op.A0), f(op.A1)
+		r := max(f(op.R()), 0)
+		a0, a1 := f(op.A0()), f(op.A1())
 		// Cairo turns an arc past a full circle around again; the canvas
 		// stops at one.
-		if !op.CCW && a1-a0 > 2*math.Pi {
+		if !op.CCW() && a1-a0 > 2*math.Pi {
 			a1 = a0 + 2*math.Pi
-		} else if op.CCW && a0-a1 > 2*math.Pi {
+		} else if op.CCW() && a0-a1 > 2*math.Pi {
 			a1 = a0 - 2*math.Pi
 		}
-		if op.CCW {
+		if op.CCW() {
 			cairoArcNegative(cr, f(op.X), f(op.Y), r, a0, a1)
 		} else {
 			cairoArc(cr, f(op.X), f(op.Y), r, a0, a1)
@@ -385,14 +388,14 @@ func (p *canvasPlayer) play(op *driver.DrawOp) {
 		cairoMoveTo(cr, f(op.X), f(op.Y))
 		p.pathNonEmpty = true
 	case driver.DrawRoundRect:
-		roundRect(cr, rect{x: f(op.X), y: f(op.Y), w: f(op.W), h: f(op.H), r: f(op.R)})
+		roundRect(cr, rect{x: f(op.X), y: f(op.Y), w: f(op.W), h: f(op.H), r: f(op.R())})
 		p.pathNonEmpty = true
 	case driver.DrawEllipse:
-		if op.R > 0 && op.RY > 0 {
+		if op.R() > 0 && op.RY() > 0 {
 			cairoNewSubPath(cr)
 			cairoSave(cr)
 			cairoTranslate(cr, f(op.X), f(op.Y))
-			cairoScale(cr, f(op.R), f(op.RY))
+			cairoScale(cr, f(op.R()), f(op.RY()))
 			cairoArc(cr, 0, 0, 1, 0, 2*math.Pi)
 			cairoRestore(cr)
 			cairoClosePath(cr)
@@ -403,20 +406,20 @@ func (p *canvasPlayer) play(op *driver.DrawOp) {
 		p.pathNonEmpty = true
 	case driver.DrawFill:
 		p.shadowed(func(cr uintptr) {
-			cairoSetFillRule(cr, fillRule(op.EvenOdd))
-			p.source(cr, p.st.fill, p.st.fillGrad)
+			cairoSetFillRule(cr, fillRule(op.EvenOdd()))
+			p.source(cr, p.st.fill, p.st.fillGrad, &cairoFillExtents)
 			cairoFillPreserve(cr)
 			cairoSetFillRule(cr, 0)
 		})
 	case driver.DrawStroke:
 		p.shadowed(func(cr uintptr) {
 			p.lineStyle(cr)
-			p.source(cr, p.st.stroke, p.st.strokeGrad)
+			p.source(cr, p.st.stroke, p.st.strokeGrad, &cairoStrokeExtents)
 			cairoStrokePreserve(cr)
 		})
 	case driver.DrawClip:
 		path := cairoCopyPath(cr)
-		cairoSetFillRule(cr, fillRule(op.EvenOdd))
+		cairoSetFillRule(cr, fillRule(op.EvenOdd()))
 		cairoClip(cr)
 		cairoSetFillRule(cr, 0)
 		cairoAppendPath(cr, path)
@@ -426,35 +429,35 @@ func (p *canvasPlayer) play(op *driver.DrawOp) {
 	case driver.DrawStrokeColor:
 		p.st.stroke, p.st.strokeGrad = op.Color, nil
 	case driver.DrawFillGradient:
-		if op.Gradient != nil && len(op.Gradient.Stops) > 0 {
-			p.st.fillGrad = op.Gradient
+		if g := p.drawing.OpGradient(op); g != nil && len(g.Stops) > 0 {
+			p.st.fillGrad = g
 		}
 	case driver.DrawStrokeGradient:
-		if op.Gradient != nil && len(op.Gradient.Stops) > 0 {
-			p.st.strokeGrad = op.Gradient
+		if g := p.drawing.OpGradient(op); g != nil && len(g.Stops) > 0 {
+			p.st.strokeGrad = g
 		}
 	case driver.DrawLineWidth:
 		p.st.width = f(op.W)
 	case driver.DrawLineCap:
-		p.st.cap = int32(op.Cap)
+		p.st.cap = int32(op.Cap())
 	case driver.DrawLineJoin:
-		p.st.join = int32(op.Join)
+		p.st.join = int32(op.Join())
 	case driver.DrawMiterLimit:
 		p.st.miter = f(op.W)
 	case driver.DrawLineDash:
 		p.st.dash = nil
-		if op.Dash != nil {
-			for _, l := range *op.Dash {
+		if d := p.drawing.OpDash(op); d != nil {
+			for _, l := range *d {
 				p.st.dash = append(p.st.dash, float64(l))
 			}
 		}
 	case driver.DrawLineDashOffset:
 		p.st.dashOffset = f(op.W)
 	case driver.DrawAlpha:
-		p.st.alpha = min(max(f(op.A), 0), 1)
+		p.st.alpha = min(max(f(op.A()), 0), 1)
 	case driver.DrawComposite:
-		if int(op.Composite) < len(cairoOperators) {
-			cairoSetOperator(cr, cairoOperators[op.Composite])
+		if c := op.Composite(); int(c) < len(cairoOperators) {
+			cairoSetOperator(cr, cairoOperators[c])
 		}
 	case driver.DrawShadow:
 		p.st.shadow = *op
@@ -513,9 +516,14 @@ func (p *canvasPlayer) lineStyle(cr uintptr) {
 	}
 }
 
-// source sets c, or g when not nil, as cr's source under the global
-// alpha.
-func (p *canvasPlayer) source(cr uintptr, c driver.Color, g *driver.CanvasGradient) {
+// source sets c, or g when not nil, as cr's source under the global alpha,
+// for painting what extents bounds (ditheredGradient). A shadow's mask takes
+// a gradient as it is.
+func (p *canvasPlayer) source(cr uintptr, c driver.Color, g *driver.CanvasGradient,
+	extents *cairoExtents) {
+	if g != nil && p.dither && cr == p.cr && p.ditheredGradient(g, p.st.alpha, extents) {
+		return
+	}
 	p.sourceWithAlpha(cr, c, g, p.st.alpha)
 }
 
@@ -619,7 +627,11 @@ func sortFloats(v []float64) {
 // on, which it blurs and paints offset in the shadow's color.
 func (p *canvasPlayer) shadowed(draw func(cr uintptr)) {
 	sh := p.st.shadow
-	if sh.Color&0xff == 0 || (sh.X == 0 && sh.Y == 0 && sh.R == 0) {
+	if sh.Color&0xff == 0 || (sh.X == 0 && sh.Y == 0 && sh.R() == 0) {
+		draw(p.cr)
+		return
+	}
+	if p.dither && p.ditheredShadow(&sh, draw) {
 		draw(p.cr)
 		return
 	}
@@ -633,7 +645,7 @@ func (p *canvasPlayer) shadowed(draw func(cr uintptr)) {
 			scale = p.v.canvas.raster.scale
 		}
 	}
-	blur := float64(sh.R) / 2 * scale // the Gaussian's deviation
+	blur := float64(sh.R()) / 2 * scale // the Gaussian's deviation
 	pad := math.Ceil(3 * blur)
 	w, h := int(math.Ceil(p.size.w*scale+2*pad)), int(math.Ceil(p.size.h*scale+2*pad))
 	if w <= 0 || h <= 0 || w*h > 1<<24 {
@@ -677,12 +689,13 @@ func (p *canvasPlayer) shadowed(draw func(cr uintptr)) {
 // text draws one line of text at the op's point, moved by its alignment,
 // leaving the current path as it was.
 func (p *canvasPlayer) text(op *driver.DrawOp) {
-	if op.Text == "" {
+	text := p.drawing.OpText(op)
+	if text == "" {
 		return
 	}
 	cr := p.cr
-	precise := op.TextRendering == driver.TextRenderingGeometricPrecision
-	l := p.sharedTextLayout(op.Text, op.Font, precise)
+	precise := op.TextRendering() == driver.TextRenderingGeometricPrecision
+	l := p.sharedTextLayout(text, p.drawing.OpFont(op), precise)
 	baseline := float64(pangoLayoutGetBaseline(l)) / pangoScale
 	x, y := float64(op.X+op.X1), float64(op.Y+op.Y1)-baseline
 	if p.pathNonEmpty {
@@ -717,11 +730,11 @@ func (p *canvasPlayer) text(op *driver.DrawOp) {
 	p.shadowed(func(cr uintptr) {
 		if stroke {
 			p.lineStyle(cr)
-			p.source(cr, p.st.stroke, p.st.strokeGrad)
+			p.source(cr, p.st.stroke, p.st.strokeGrad, &cairoStrokeExtents)
 			cairoStrokePreserve(cr)
 			return
 		}
-		p.source(cr, p.st.fill, p.st.fillGrad)
+		p.source(cr, p.st.fill, p.st.fillGrad, &cairoFillExtents)
 		cairoFillPreserve(cr)
 	})
 }
@@ -748,7 +761,7 @@ func layoutTextRuns(l uintptr, x, y float64, out []textRun) ([]textRun, bool) {
 			if gi.item != nil && gi.glyphs != nil && gi.item.analysis.font != 0 {
 				var logical pangoRectangle
 				pangoLayoutIterGetRunExtents(iter, nil, &logical)
-				rb := pangoLayoutIterGetRunBaseline(iter)
+				rb := runBaseline(iter)
 				c := runHasColorGlyphs(gi)
 				hasColor = hasColor || c
 				out = append(out, textRun{
@@ -845,7 +858,7 @@ func (p *canvasPlayer) fillMixedTextRuns(l uintptr, runs []textRun) {
 	cText := pangoLayoutGetText(l)
 	p.shadowed(func(cr uintptr) {
 		if hasPath {
-			p.source(cr, p.st.fill, p.st.fillGrad)
+			p.source(cr, p.st.fill, p.st.fillGrad, &cairoFillExtents)
 			cairoFill(cr)
 		}
 		for _, r := range runs {
@@ -863,7 +876,7 @@ func (p *canvasPlayer) fillMixedTextRuns(l uintptr, runs []textRun) {
 				cairoPatternDestroy(pat)
 			} else {
 				cairoMoveTo(cr, r.x, r.y)
-				p.source(cr, p.st.fill, p.st.fillGrad)
+				p.source(cr, p.st.fill, p.st.fillGrad, nil)
 				pangoCairoShowGlyphItem(cr, cText, r.run)
 			}
 		}
@@ -930,8 +943,11 @@ func (p *canvasPlayer) sharedTextLayout(text string, font driver.Font, precise b
 				p.hasUIFamily = true
 			}
 			cf.desc = fontDescription(font, p.uiFamily)
+			cf.attrs = pangoAttrListNew()
+			if font.Language != "" {
+				pangoAttrListInsert(cf.attrs, pangoAttrLanguageNew(pangoLanguageFromString(cstr(font.Language))))
+			}
 			if f := driver.FontPangoFeatures(font); f != "" {
-				cf.attrs = pangoAttrListNew()
 				pangoAttrListInsert(cf.attrs, pangoAttrFontFeaturesNew(cstr(f)))
 			}
 			if p.fontCache == nil {
@@ -945,6 +961,7 @@ func (p *canvasPlayer) sharedTextLayout(text string, font driver.Font, precise b
 		*hasFontSlot = true
 	}
 	pangoLayoutSetTextStr(l, text)
+	alignRuns(l, nil)
 	return l
 }
 
@@ -1040,7 +1057,7 @@ func (p *canvasPlayer) drawImage(op *driver.DrawOp, surf uintptr, picWidth int, 
 		// The picture's pixels in the image's points.
 		k := float64(nat.Width) / float64(picWidth)
 		cairoScale(cr, k, k)
-		setPictureSource(cr, surf, op.Sampling)
+		setPictureSource(cr, surf, op.Sampling())
 		// Pad edge texels so bilinear scaling does not blend with transparent
 		// pixels outside the source surface; the clip above bounds the draw.
 		cairoPatternSetExtend(cairoGetSource(cr), 3) // CAIRO_EXTEND_PAD
@@ -1053,7 +1070,7 @@ func (p *canvasPlayer) drawImage(op *driver.DrawOp, surf uintptr, picWidth int, 
 }
 
 func (s *imageSlot) canvasSurface(op *driver.DrawOp) uintptr {
-	if !op.Tinted || op.Color == 0xffffffff {
+	if !op.Tinted() || op.Color == 0xffffffff {
 		return s.surfaceOf(0)
 	}
 	if s.canvasTint != 0 && s.canvasTintColor == op.Color {

@@ -81,6 +81,16 @@ func TestJavaHandshakeConstantsMatchGo(t *testing.T) {
 	checkBit("FEAT_SELECTION_HIGHLIGHT", featSelectionHighlight)
 	checkBit("FEAT_KEYFRAME_FRAME_RATE", featKeyframeFrameRate)
 	checkBit("FEAT_WORD_BREAK", featWordBreak)
+	checkBit("FEAT_IMAGE_DECODE", featImageDecode)
+	checkBit("FEAT_DECODERS", featDecoders)
+	checkBit("FEAT_CLEAR_TEXT_SELECTION", featClearTextSelection)
+	checkBit("FEAT_WHEEL_ACTIVATION", featWheelActivation)
+	checkBit("FEAT_MASK_IMAGE", featMaskImage)
+	checkBit("FEAT_STYLE_SHADOW", featStyleShadow)
+	checkBit("FEAT_MODAL_BACK_PREVIEW", featModalBackPreview)
+	checkBit("FEAT_KEYFRAME_FILL", featKeyframeFill)
+	checkBit("FEAT_SOUND_REGION", featSoundRegion)
+	checkBit("FEAT_GPU_FRAME_DONE", featGPUFrameDone)
 	checkInt("ASSET_PACKS_WATCH", assetPacksWatch)
 	checkInt("ASSET_PACKS_FETCH", assetPacksFetch)
 }
@@ -375,12 +385,18 @@ func TestAndroidWebAndVideoCheckpointRestore(t *testing.T) {
 	})
 }
 
-// TestClipboardPayload pins extClipboard's layout, which NsgoView reads: the operation, the flags with sensitive as bit 0, and the text.
+// TestClipboardPayload pins extClipboard's layout, which NsgoView reads: the operation, the flags with sensitive as bit 0 and HTML as bit 1, the text, and the HTML.
 func TestClipboardPayload(t *testing.T) {
 	var w writer
-	writeClipboard(&w, clipboardSet, "s3cret", true)
+	writeClipboard(&w, clipboardSet, "s3cret", "", true)
 	r := reader{buf: w.buf}
 	if op, flags, text := r.byte(), r.byte(), r.str(); op != clipboardSet || flags != 1 || text != "s3cret" || len(r.buf) != 0 {
 		t.Errorf("payload = op %d flags %d text %q, %d bytes left", op, flags, text, len(r.buf))
+	}
+	w = writer{}
+	writeClipboard(&w, clipboardSet, "bold", "<b>bold</b>", false)
+	r = reader{buf: w.buf}
+	if op, flags, text, html := r.byte(), r.byte(), r.str(), r.str(); op != clipboardSet || flags != 2 || text != "bold" || html != "<b>bold</b>" || len(r.buf) != 0 {
+		t.Errorf("payload = op %d flags %d text %q html %q, %d bytes left", op, flags, text, html, len(r.buf))
 	}
 }

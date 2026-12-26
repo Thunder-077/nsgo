@@ -392,6 +392,10 @@ func (s *surface) moveFrame(v *view, it *driver.MountItem, lb *layoutBatch) bool
 			delete(s.layoutMotions, v)
 			v.layoutMotion = nil
 		}
+		if v.layoutAnim.Truthy() {
+			v.layoutAnim.Call("cancel")
+			v.layoutAnim = js.Undefined()
+		}
 		return false
 	}
 	f := it.Frame
@@ -659,6 +663,9 @@ func (s *surface) listenViewDrags(ls *listeners) {
 			source = v
 			report(e, driver.GestureBegan)
 			return
+		}
+		if s.followsDrag(e.Get("target")) {
+			e.Call("preventDefault")
 		}
 	})
 	ls.on(s.host, "dragover", func(e js.Value) {

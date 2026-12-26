@@ -43,9 +43,9 @@ func sameWebFrame(a, b *driver.WebConfig) bool {
 func webFrameSandbox(c *driver.WebConfig, src driver.WebSource, pageOrigin string, isSrcdoc bool) string {
 	var sandbox []string
 	if c.Restricted {
-		sandbox = []string{"allow-forms", "allow-modals"}
+		sandbox = []string{"allow-forms", "allow-modals", "allow-pointer-lock"}
 	} else {
-		sandbox = []string{"allow-forms", "allow-popups", "allow-popups-to-escape-sandbox", "allow-modals", "allow-downloads"}
+		sandbox = []string{"allow-forms", "allow-popups", "allow-popups-to-escape-sandbox", "allow-modals", "allow-pointer-lock", "allow-downloads"}
 	}
 	if !c.NoJavaScript {
 		sandbox = append(sandbox, "allow-scripts")
@@ -296,7 +296,15 @@ func webRestrictedBridge(token string, exposeBridge bool, c *driver.WebConfig, r
         if (p === "*") return true;
         if (startsWith.call(p, "*.")) {
           const suffix = slice.call(p, 1);
-          if (endsWith.call(host, suffix) && host.length > suffix.length) return true;
+          if (endsWith.call(host, suffix) && host.length > suffix.length) {
+            const sub = slice.call(host, 0, host.length - suffix.length);
+            const labels = sub.split(".");
+            let valid = labels.length > 0;
+            for (let j = 0; j < labels.length; j++) {
+              if (labels[j] === "") { valid = false; break; }
+            }
+            if (valid) return true;
+          }
         } else if (p === host) {
           return true;
         }

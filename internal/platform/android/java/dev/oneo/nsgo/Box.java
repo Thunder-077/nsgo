@@ -36,16 +36,28 @@ final class Box extends GradientDrawable implements BackgroundClipText {
     private final Path clipPath = new Path();
     private final Path childClip = new Path();
     private final Path cutPath = new Path();
+    private Paint maskPaint;
+    private final Rect maskBounds = new Rect();
     private boolean decorated;
     private boolean hasOuter, hasInset, hasBorder, hasBody, hasOutline;
     private Look appliedLook;
     private boolean hasApplied;
     private float appliedAlpha;
-    private float appliedElevation;
-    private boolean appliedShadowed;
-    private static final int OUTER = 1, BODY = 2, OUTLINE = 4;
+    private static final int OUTER = 1, BODY = 2, OUTLINE = 4, BORDER = 8;
+    /** Whether the view draws the border over its content, in end, as CSS and other platforms do, rather than with its background. */
+    private boolean borderOver;
+    /** The look's shadows, then shadowColor's under them. */
+    private Look.Shadow[] shadows = {};
     /** Whether the view clips its content, independently of its outer decoration. */
     boolean clip;
+
+    private float platformDepth;
+
+    /** The camera distance view had before a look gave it one. */
+    float platformDepth(View view) {
+        if (platformDepth == 0) platformDepth = view.getCameraDistance();
+        return platformDepth;
+    }
 
     boolean sameLook(Look next) {
         return decorated && look.sameBox(next);
@@ -59,21 +71,11 @@ final class Box extends GradientDrawable implements BackgroundClipText {
         return appliedAlpha;
     }
 
-    float appliedElevation() {
-        return appliedElevation;
-    }
-
-    boolean appliedShadowed() {
-        return appliedShadowed;
-    }
-
-    void recordApplied(Look l, float alpha, float elevation, boolean shadowed) {
+    void recordApplied(Look l, float alpha) {
         if (appliedLook == null) appliedLook = new Look();
         appliedLook.copyFrom(l);
         hasApplied = true;
         appliedAlpha = alpha;
-        appliedElevation = elevation;
-        appliedShadowed = shadowed;
     }
 
     void resetApplied() {
@@ -100,6 +102,7 @@ final class Box extends GradientDrawable implements BackgroundClipText {
     static boolean covers(View view) {
         Box box = background(view);
         return box != null && view.getAlpha() >= 1f && !box.filtered() && box.look.clipPath == null
+                && box.look.mask == null
                 && view.getLayerType() == View.LAYER_TYPE_NONE && !box.look.clipText
                 && (box.look.background >>> 24) == 0xff && !box.look.rounded();
     }
@@ -121,7 +124,7 @@ final class Box extends GradientDrawable implements BackgroundClipText {
     /** Whether the look last applied to the view gives it a filter or a blend mode, which Look.apply draws through a RenderEffect or a layer. */
     private boolean filtered() {
         Look l = applied();
-        return l != null && (l.colorMatrix != null || l.blur > 0 || l.dropShadow != null || l.blend != 0);
+        return l != null && (l.colorMatrix != null || l.blur > 0 || l.dropShadow != null || l.blend != 0 || l.contentShadow() != null);
     }
 
     /** The logical clip, also used by hit testing once the render node stays unclipped. */
@@ -130,18 +133,38 @@ final class Box extends GradientDrawable implements BackgroundClipText {
         return box != null && box.clip || view.getClipToOutline();
     }
 
-    /** Draws the outer shadows and clips the following View.draw to the body's corners. */
+    /**
+     * Draws the outer shadows and clips the following View.draw to the body's
+     * corners, wrapping the whole view (outer shadows, body, children and
+     * outline) under clipPath and maskImage when set. The border is left to end.
+     */
     static int begin(Canvas canvas, View view) {
         Box box = background(view);
         if (box == null) return -1;
+        box.borderOver = true;
+        boolean hasCut = box.look.clipPath != null;
+        boolean hasMask = box.look.mask != null;
+        boolean hasClip = box.clip;
+        if (!hasCut && !hasMask && !hasClip) return -1;
         int w = view.getWidth(), h = view.getHeight();
-        if (box.look.clipPath != null) {
+        if (hasCut) {
             // The clip path cuts all the view draws, its outer shadows and outline too: end restores it after them.
             canvas.save();
             canvas.clipPath(box.cut(w, h));
-            if (!box.clip) return canvas.save();
         }
-        if (!box.clip) return -1;
+        if (hasMask) {
+            // Android translates the canvas by the view's scroll offset before draw(); getDrawingRect follows it.
+            Rect b = box.maskBounds;
+            view.getDrawingRect(b);
+            if (b.isEmpty()) {
+                canvas.save();
+                canvas.clipRect(0, 0, 0, 0);
+            } else {
+                canvas.saveLayer(b.left, b.top, b.right, b.bottom, null);
+                canvas.clipRect(b);
+            }
+        }
+        if (!hasClip) return canvas.save();
         // View.draw normally updates these bounds, after begin has run.
         box.setBounds(0, 0, w, h);
         if (box.hasOuter) box.draw(canvas, OUTER);
@@ -177,15 +200,52 @@ final class Box extends GradientDrawable implements BackgroundClipText {
         return save;
     }
 
-    /** Restores the ancestor's clip and draws the outline over the clipped body. */
+    /** Restores the ancestor's clip, draws the border and the outline over the clipped body, and applies maskImage and clipPath. */
     static void end(Canvas canvas, View view, int save) {
-        if (save < 0) return;
-        canvas.restoreToCount(save);
+        if (save >= 0) canvas.restoreToCount(save);
         Box box = background(view);
         if (box == null) return;
+        if (box.hasBorder) {
+            box.setBounds(0, 0, view.getWidth(), view.getHeight());
+            // Android scrolls the canvas by the view's offset before draw().
+            float sx = view.getScrollX(), sy = view.getScrollY();
+            canvas.translate(sx, sy);
+            box.draw(canvas, BORDER);
+            canvas.translate(-sx, -sy);
+        }
+        if (save < 0) return;
         if (box.clip && box.hasOutline) box.draw(canvas, OUTLINE);
-        // begin saved the clip path just before.
-        if (box.look.clipPath != null) canvas.restoreToCount(save - 1);
+        int next = save;
+        if (box.look.mask != null) {
+            next--;
+            Rect b = box.maskBounds;
+            view.getDrawingRect(b);
+            if (!b.isEmpty()) box.drawMask(canvas, b);
+            canvas.restoreToCount(next);
+        }
+        // begin saved the clip path just before the mask (or clip) layer.
+        if (box.look.clipPath != null) canvas.restoreToCount(next - 1);
+    }
+
+    /** Composites the gradient alpha mask over the clipped offscreen layer with DST_IN. */
+    private void drawMask(Canvas canvas, Rect b) {
+        if (maskPaint == null) {
+            maskPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            maskPaint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.DST_IN));
+        }
+        Shader shader = look.mask.shader(b.width(), b.height());
+        maskPaint.setShader(shader);
+        // Fill the whole clipped layer (not only rect b) so rotated views
+        // cannot leak anti-aliased outlines or outer shadows outside b.
+        if (b.left != 0 || b.top != 0) {
+            int s = canvas.save();
+            canvas.translate(b.left, b.top);
+            canvas.drawPaint(maskPaint);
+            canvas.restoreToCount(s);
+        } else {
+            canvas.drawPaint(maskPaint);
+        }
+        maskPaint.setShader(null);
     }
 
     /** Writes the clip path for a w by h box to cutPath and returns it. */
@@ -231,7 +291,13 @@ final class Box extends GradientDrawable implements BackgroundClipText {
         look.copyFrom(next);
         decorated = true;
         boolean outer = false, inset = false;
-        for (Look.Shadow s : look.shadows) {
+        shadows = look.shadows;
+        Look.Shadow own = look.boxShadow();
+        if (own != null) {
+            shadows = java.util.Arrays.copyOf(look.shadows, look.shadows.length + 1);
+            shadows[look.shadows.length] = own;
+        }
+        for (Look.Shadow s : shadows) {
             if ((s.color >>> 24) == 0) continue;
             if (s.inset) inset = true;
             else outer = true;
@@ -249,7 +315,7 @@ final class Box extends GradientDrawable implements BackgroundClipText {
         }
         hasBorder = bordered;
         boolean fillsBox = !look.clipText && ((look.background >>> 24) != 0 || look.gradients.length > 0);
-        hasBody = fillsBox || hasInset || hasBorder;
+        hasBody = fillsBox || hasInset;
         hasOutline = look.outline != null && look.outline.width > 0 && (look.outline.color >>> 24) != 0;
         setColor(look.background);
         float[] c = corners();
@@ -286,25 +352,23 @@ final class Box extends GradientDrawable implements BackgroundClipText {
 
     @Override
     public void draw(Canvas canvas) {
-        draw(canvas, clip ? BODY : OUTER | BODY | OUTLINE);
+        draw(canvas, (clip ? BODY : OUTER | BODY | OUTLINE) | (borderOver ? 0 : BORDER));
     }
 
     private void draw(Canvas canvas, int parts) {
         boolean drawOuter = (parts & OUTER) != 0 && hasOuter;
         boolean drawBody = (parts & BODY) != 0 && hasBody;
         boolean drawOutline = (parts & OUTLINE) != 0 && hasOutline;
-        if (!drawOuter && !drawBody && !drawOutline) return;
+        boolean drawBorder = (parts & BORDER) != 0 && hasBorder;
+        if (!drawOuter && !drawBody && !drawOutline && !drawBorder) return;
         Rect b = getBounds();
         float w = b.width(), h = b.height();
         if (w <= 0 || h <= 0) return;
         // Fast path for square boxes with only solid fill and/or solid border (most table rows and cells).
-        if (!drawOuter && drawBody && !drawOutline && !look.rounded() && look.gradients.length == 0 && !hasInset
-                && !look.clipText) {
-            if (drawSquareBody(canvas, b.left, b.top, w, h)) return;
-        }
+        boolean plain = !drawOuter && !drawOutline && (!drawBody || look.gradients.length == 0 && !hasInset && !look.clipText);
+        if (plain && !look.rounded() && drawSquareBody(canvas, b.left, b.top, w, h, drawBody, drawBorder)) return;
         float[] radii = Shape.fit(corners(), w, h);
-        if (!drawOuter && drawBody && !drawOutline && !look.continuous && look.gradients.length == 0 && !hasInset
-                && !look.clipText && drawRoundBody(canvas, b.left, b.top, w, h, radii)) {
+        if (plain && !look.continuous && drawRoundBody(canvas, b.left, b.top, w, h, radii, drawBody, drawBorder)) {
             return;
         }
         boolean continuous = look.continuous;
@@ -312,7 +376,6 @@ final class Box extends GradientDrawable implements BackgroundClipText {
         canvas.translate(b.left, b.top);
         box(path, 0, 0, w, h, radii, continuous);
         // The first shadow is on top.
-        Look.Shadow[] shadows = look.shadows;
         if (drawOuter) for (int i = shadows.length - 1; i >= 0; i--) {
             Look.Shadow s = shadows[i];
             if (s.inset || (s.color >>> 24) == 0) continue;
@@ -325,9 +388,9 @@ final class Box extends GradientDrawable implements BackgroundClipText {
             paint.setMaskFilter(null);
             canvas.restoreToCount(at);
         }
+        boolean rimmed = look.hasRim();
         if (drawBody) {
             paint.setStyle(Paint.Style.FILL);
-            boolean rimmed = look.hasRim();
             if (!look.clipText) {
                 if (rimmed) {
                     // Stop the fill inset under the border so curved outer edge pixels take only the rimmed border color, matching driver.ViewStyle.Rim (and border()'s 1 px minimum stroke width).
@@ -348,12 +411,9 @@ final class Box extends GradientDrawable implements BackgroundClipText {
                     paint.setShader(null);
                 }
             }
-            if (hasInset || hasBorder) {
-                float[] widths = widths();
-                if (hasInset) insets(canvas, w, h, radii, widths);
-                if (hasBorder) border(canvas, w, h, radii, widths, rimmed ? look.rimColor() : look.borderColor);
-            }
+            if (hasInset) insets(canvas, w, h, radii, widths());
         }
+        if (drawBorder) border(canvas, w, h, radii, widths(), rimmed ? look.rimColor() : look.borderColor);
         Look.Outline o = look.outline;
         if (drawOutline && o != null && o.width > 0 && (o.color >>> 24) != 0) {
             float out = o.offset + o.width / 2;
@@ -363,12 +423,12 @@ final class Box extends GradientDrawable implements BackgroundClipText {
     }
 
     /**
-     * Draws a square box with solid background and optional solid uniform or single-side border directly via drawRect,
+     * Draws the fill, the border or both of a square box with a solid background and an optional solid uniform or single-side border directly via drawRect,
      * avoiding Path construction, canvas.save, and Shape.roundedRect allocations. Returns false for complex borders.
      */
-    private boolean drawSquareBody(Canvas canvas, float left, float top, float w, float h) {
+    private boolean drawSquareBody(Canvas canvas, float left, float top, float w, float h, boolean fill, boolean edge) {
         boolean dashed = look.borderStyle == Protocol.BORDER_DASHED || look.borderStyle == Protocol.BORDER_DOTTED;
-        if (hasBorder) {
+        if (edge) {
             if (dashed) return false;
             if (look.sides) {
                 int active = 0;
@@ -383,12 +443,12 @@ final class Box extends GradientDrawable implements BackgroundClipText {
                 if (!same && active > 1) return false;
             }
         }
-        if ((look.background >>> 24) != 0) {
+        if (fill && (look.background >>> 24) != 0) {
             paint.setStyle(Paint.Style.FILL);
             paint.setColor(look.background);
             canvas.drawRect(left, top, left + w, top + h, paint);
         }
-        if (!hasBorder) return true;
+        if (!edge) return true;
         if (!look.sides) {
             if ((look.borderColor >>> 24) == 0 || look.border <= 0) return true;
             float wd = Math.max(1, look.border);
@@ -434,14 +494,14 @@ final class Box extends GradientDrawable implements BackgroundClipText {
     }
 
     /**
-     * Draws a box whose four corners share one circular radius, with a solid fill and optional solid uniform border, as round rects, which the GPU renderer draws analytically: the same shape as a path costs a tessellation or a coverage mask in every frame that shows it, which made rounded list rows the largest part of a scrolling frame's GPU work (#3822). Returns false for any other box.
+     * Draws the fill, the edge or both of a box whose four corners share one circular radius, with a solid fill and optional solid uniform border, as round rects, which the GPU renderer draws analytically: the same shape as a path costs a tessellation or a coverage mask in every frame that shows it, which made rounded list rows the largest part of a scrolling frame's GPU work (#3822). Returns false for any other box.
      */
-    private boolean drawRoundBody(Canvas canvas, float left, float top, float w, float h, float[] radii) {
+    private boolean drawRoundBody(Canvas canvas, float left, float top, float w, float h, float[] radii, boolean fill, boolean edge) {
         float r = radii[0];
         if (radii[1] != r || radii[2] != r || radii[3] != r) return false;
         float wd = 0;
         int borderColor = 0;
-        if (hasBorder) {
+        if (edge) {
             if (look.borderStyle == Protocol.BORDER_DASHED || look.borderStyle == Protocol.BORDER_DOTTED) return false;
             float[] bw = widths();
             int c = look.sides ? look.borderColors[0] : look.borderColor;
@@ -459,13 +519,13 @@ final class Box extends GradientDrawable implements BackgroundClipText {
         if (look.hasRim()) {
             // As draw: the fill stops inset under the border, which takes the rimmed color.
             float inset = Math.max(0.75f, look.rimInset());
-            if (w > 2 * inset && h > 2 * inset) {
+            if (fill && w > 2 * inset && h > 2 * inset) {
                 float ri = r > 0 ? Math.max(r - inset, 0) : 0;
                 paint.setColor(look.background);
                 canvas.drawRoundRect(left + inset, top + inset, left + w - inset, top + h - inset, ri, ri, paint);
             }
             borderColor = look.rimColor();
-        } else if ((look.background >>> 24) != 0) {
+        } else if (fill && (look.background >>> 24) != 0) {
             paint.setColor(look.background);
             canvas.drawRoundRect(left, top, left + w, top + h, r, r, paint);
         }
@@ -491,9 +551,7 @@ final class Box extends GradientDrawable implements BackgroundClipText {
     private void blurred(Look.Shadow s) {
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(s.color);
-        float sigma = s.blur / 2;
-        // Skia's radius for a deviation.
-        float radius = (sigma - 0.5f) / 0.57735f;
+        float radius = Look.blurRadius(s.blur / 2);
         paint.setMaskFilter(radius > 0 ? new BlurMaskFilter(radius, BlurMaskFilter.Blur.NORMAL) : null);
     }
 
@@ -551,11 +609,6 @@ final class Box extends GradientDrawable implements BackgroundClipText {
         };
     }
 
-    /**
-     * Draws the border: a stroke along its middle when it is dashed or the
-     * same all round, else the ring between the box and the padding box,
-     * each side filling its part, as CSS joins sides that differ.
-     */
     private static Paint srcIn;
 
     /**
@@ -595,6 +648,12 @@ final class Box extends GradientDrawable implements BackgroundClipText {
         canvas.restoreToCount(save);
     }
 
+    /**
+     * Draws the border: a stroke along its middle when it is the same all
+     * round, else each side in its part of the box, as CSS joins sides that
+     * differ: a line of its own dashes or dots, or its share of the ring
+     * between the box and the padding box.
+     */
     private void border(Canvas canvas, float w, float h, float[] radii, float[] widths, int borderColor) {
         int[] colors;
         if (look.sides) {
@@ -611,13 +670,23 @@ final class Box extends GradientDrawable implements BackgroundClipText {
         boolean same = widths[0] == widths[1] && widths[1] == widths[2] && widths[2] == widths[3]
                 && colors[0] == colors[1] && colors[1] == colors[2] && colors[2] == colors[3];
         boolean dashed = look.borderStyle == Protocol.BORDER_DASHED || look.borderStyle == Protocol.BORDER_DOTTED;
-        if (dashed || same) {
+        if (same) {
             float wd = Math.max(1, widest);
             stroke(canvas, wd / 2, wd / 2, w - wd, h - wd, Shape.inset(radii, wd / 2), wd, colors[0], look.borderStyle);
             return;
         }
         float top = Math.min(widths[0], h), right = Math.min(widths[1], w);
         float bottom = Math.min(widths[2], h), left = Math.min(widths[3], w);
+        if (dashed) {
+            float[] parts = {
+                0, 0, w, 0, w - right, top, left, top,
+                w, 0, w, h, w - right, h - bottom, w - right, top,
+                w, h, 0, h, left, h - bottom, w - right, h - bottom,
+                0, h, 0, 0, left, top, left, h - bottom,
+            };
+            for (int i = 0; i < 4; i++) dashes(canvas, i, w, h, radii, widths, colors[i], parts);
+            return;
+        }
         ring.reset();
         ring.setFillType(Path.FillType.EVEN_ODD);
         Shape.roundedRect(ring, 0, 0, w, h, radii, look.continuous);
@@ -637,11 +706,43 @@ final class Box extends GradientDrawable implements BackgroundClipText {
         canvas.restoreToCount(save);
     }
 
+    /** Strokes side i's dashes or dots, in the i-th of parts, each a fan as fill takes. */
+    private void dashes(Canvas canvas, int i, float w, float h, float[] radii, float[] widths, int color, float[] parts) {
+        float width = widths[i];
+        if (width <= 0 || (color >>> 24) == 0) return;
+        int save = canvas.save();
+        int p = i * 8;
+        fan(parts[p], parts[p + 1], parts[p + 2], parts[p + 3], parts[p + 4], parts[p + 5], parts[p + 6], parts[p + 7], w / 2, h / 2);
+        canvas.clipPath(side);
+        side.reset();
+        if (look.rounded()) {
+            // The middle line of the border, around the box.
+            float[] half = {widths[0] / 2, widths[1] / 2, widths[2] / 2, widths[3] / 2};
+            Shape.ellipticRect(side, half[3], half[0], Math.max(w - half[1] - half[3], 0), Math.max(h - half[0] - half[2], 0),
+                    innerRadii(radii, half), look.continuous);
+        } else {
+            float in = width / 2, end = look.borderStyle == Protocol.BORDER_DOTTED ? in : 0;
+            switch (i) {
+                case 0: side.moveTo(end, in); side.lineTo(w - end, in); break;
+                case 1: side.moveTo(w - in, end); side.lineTo(w - in, h - end); break;
+                case 2: side.moveTo(w - end, h - in); side.lineTo(end, h - in); break;
+                default: side.moveTo(in, h - end); side.lineTo(in, end);
+            }
+        }
+        strokeSide(canvas, width, color, look.borderStyle);
+        canvas.restoreToCount(save);
+    }
+
     /** Strokes a box in color, width wide, dashed or dotted as style says. */
     private void stroke(Canvas canvas, float x, float y, float w, float h, float[] radii, float width, int color, int style) {
         if ((color >>> 24) == 0 || width <= 0) return;
         side.reset();
         Shape.roundedRect(side, x, y, w, h, radii, look.continuous);
+        strokeSide(canvas, width, color, style);
+    }
+
+    /** Strokes the path in side. */
+    private void strokeSide(Canvas canvas, float width, int color, int style) {
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(width);
         paint.setColor(color);
@@ -662,6 +763,12 @@ final class Box extends GradientDrawable implements BackgroundClipText {
     private void fill(Canvas canvas, float width, int color, float ax, float ay, float bx, float by,
             float bix, float biy, float aix, float aiy, float cx, float cy) {
         if (width <= 0 || (color >>> 24) == 0) return;
+        fan(ax, ay, bx, by, bix, biy, aix, aiy, cx, cy);
+        paint.setColor(color);
+        canvas.drawPath(side, paint);
+    }
+
+    private void fan(float ax, float ay, float bx, float by, float bix, float biy, float aix, float aiy, float cx, float cy) {
         side.reset();
         side.moveTo(ax, ay);
         side.lineTo(bx, by);
@@ -669,8 +776,6 @@ final class Box extends GradientDrawable implements BackgroundClipText {
         side.lineTo(cx, cy);
         side.lineTo(aix, aiy);
         side.close();
-        paint.setColor(color);
-        canvas.drawPath(side, paint);
     }
 
     /** A gradient resolved against its box in fractions, as driver.GradientPaint. */

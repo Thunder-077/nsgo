@@ -310,6 +310,7 @@ const (
 	webkitNetworkProxyDefault = 0   // WEBKIT_NETWORK_PROXY_MODE_DEFAULT
 	webkitNetworkProxyNoProxy = 1   // WEBKIT_NETWORK_PROXY_MODE_NO_PROXY
 	webkitNetworkProxyCustom  = 2   // WEBKIT_NETWORK_PROXY_MODE_CUSTOM
+	gtkOverflowVisible        = 0
 	gtkOverflowHidden         = 1
 )
 
@@ -581,6 +582,8 @@ func (w *window) makeWeb(v *view) {
 	w.connect(v, wv.widget, "resource-load-started", cbWebResourceStarted)
 	w.connect(v, wv.widget, "decide-policy", cbWebPolicy)
 	w.connect(v, wv.widget, "create", cbWebCreate)
+	w.connect(v, wv.widget, "enter-fullscreen", cbWebEnterFullScreen)
+	w.connect(v, wv.widget, "leave-fullscreen", cbWebLeaveFullScreen)
 	w.connect(v, wv.widget, "permission-request", cbWebPermission)
 	w.connect(v, wv.widget, "map", cbWebMap)
 	if p := wv.config.Subresources; p != nil {

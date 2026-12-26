@@ -4,16 +4,17 @@ package harmonyos
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	"io"
+	"math"
 	"strings"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/logging"
+	batch "github.com/nsgo-dev/nsgo/internal/platform/ops"
 	"github.com/nsgo-dev/nsgo/internal/platform/webstyle"
 )
 
@@ -21,15 +22,13 @@ import (
 // applies to its tree of views: it keeps the views' frames, styles and text,
 // as a batch sends what changed, and writes one operation for each.
 type mounter struct {
-	s     *surface
-	views map[driver.NodeID]*view
-	// order counts the inserts, so a press goes to the view drawn last
-	// among those stacked.
-	order uint32
-	root  driver.NodeID
-	o     ops
-	anim  *driver.Animator
-	scene *touchScene
+	s       *surface
+	views   map[driver.NodeID]*view
+	root    driver.NodeID
+	o       ops
+	anim    *driver.Animator
+	scene   *touchScene
+	presses *touchInput
 	// frame is called when a frame the engine asked for begins.
 	frame func()
 	// clock is the time style transitions step on, the surface's
@@ -78,13 +77,9 @@ type mounter struct {
 type view struct {
 	id   driver.NodeID
 	kind driver.ViewKind
-	// parent, frame, order and pressable are what a press at a point needs:
-	// the view's frame in its parent, the order it was inserted in, and
-	// whether it asks for a press.
+	// parent and frame place the view on the page.
 	parent        driver.NodeID
 	frame         driver.Bounds
-	order         uint32
-	pressable     bool
 	disabled      bool
 	readonly      bool
 	masked        bool
@@ -127,6 +122,10 @@ type view struct {
 	// answers carry.
 	applied   uint32
 	multiline bool
+
+	// runs says the host was sent runs for the text, and sentScroll the last offset it was asked to scroll to, as written (scrollKey).
+	runs       bool
+	sentScroll string
 }
 
 // imagePixels sends an image view the pixel copy it shows, as its width, height and premultiplied RGBA in base64, when the copy changed; a view that stops showing pixels gets an empty one, so the host lets its PixelMap go.
@@ -148,7 +147,7 @@ func (m *mounter) imagePixels(it *driver.MountItem) {
 }
 
 func newMounter(s *surface) *mounter {
-	return &mounter{
+	m := &mounter{
 		s:             s,
 		views:         map[driver.NodeID]*view{},
 		scene:         newTouchScene(nil),
@@ -156,14 +155,17 @@ func newMounter(s *surface) *mounter {
 		droppedNative: map[string]bool{},
 		cookieFilters: map[uint32]driver.WebCookieFilter{},
 	}
+	m.presses = newTouchInput(m.scene, func(ev driver.Event) { m.s.dispatch(ev) }, m.refresh)
+	return m
 }
 
-func (m *mounter) captureTouches(e *driver.Event) {
-	if m.scene == nil {
-		return
+// touch handles the fingers the page reports, in ev.
+func (m *mounter) touch(ev driver.Event) {
+	if ev.Phase == driver.GestureBegan {
+		m.keyMatcher.Reset()
 	}
 	m.scene.anim = m.anim
-	m.scene.captureTouches(e)
+	m.presses.touch(ev)
 }
 
 // viewStyle is v's style, read-only.
@@ -470,8 +472,6 @@ func (m *mounter) itemWithDetach(b *driver.MountBatch, it *driver.MountItem, det
 	case driver.ItemInsert:
 		if v := m.views[it.ID]; v != nil {
 			v.parent = it.Parent
-			m.order++
-			v.order = m.order
 			if v.kind == driver.KindModal && !v.presented {
 				v.presented = true
 				m.pending = append(m.pending, driver.Event{Kind: driver.EventModalShown, ID: v.id})
@@ -490,6 +490,9 @@ func (m *mounter) itemWithDetach(b *driver.MountBatch, it *driver.MountItem, det
 		}
 		delete(m.styling, it.ID)
 		delete(m.views, it.ID)
+		if m.presses != nil {
+			m.presses.forget(it.ID)
+		}
 		m.o.op("d", it.ID)
 		if isModal {
 			m.pending = append(m.pending, driver.Event{Kind: driver.EventModalDismissed, ID: it.ID})
@@ -619,19 +622,9 @@ func (m *mounter) itemWithDetach(b *driver.MountBatch, it *driver.MountItem, det
 		// answered a tap on the device. UIKit, AppKit and Android need
 		// this area to know where to look; here there is nothing to apply.
 	case driver.ItemStickyCells:
-		// Each cell's id and the offsets it travels between. The render layer moves it from its frame by driver.StickyShift's signed travel, as Android's runtime does. An animated inset has no value to follow here, so Start already counts it.
-		type cell struct {
-			Cell   driver.NodeID `json:"c"`
-			Start  driver.Points `json:"s"`
-			End    driver.Points `json:"e"`
-			Pinned bool          `json:"p,omitempty"`
-		}
-		cells := make([]cell, 0, len(it.Sticky()))
-		for _, c := range it.Sticky() {
-			cells = append(cells, cell{Cell: c.Cell, Start: c.Start, End: c.End, Pinned: c.Pinned})
-		}
-		if data, err := json.Marshal(cells); err == nil {
-			m.o.op("sticky", it.ID).str(string(data))
+		// The render layer moves each cell from its frame by driver.StickyShift's signed travel, as Android's runtime does. An animated inset has no value to follow here, so Start already counts it.
+		if data, err := stickyJSON(it.Sticky()); err == nil {
+			m.o.op("sticky", it.ID).str(data)
 		}
 	case driver.ItemScrollTo:
 		m.scrollTo(it.ID, it.Point, it.Animated)
@@ -684,6 +677,12 @@ func (m *mounter) itemWithDetach(b *driver.MountBatch, it *driver.MountItem, det
 		limit := 1
 		if it.Files() != nil && it.Files().Limit > 0 {
 			limit = it.Files().Limit
+		}
+		m.s.bridge.Call("pickfiles", int(it.Count), limit)
+	case driver.ItemPickMedia:
+		limit := 1
+		if it.Media() != nil && it.Media().Limit > 0 {
+			limit = it.Media().Limit
 		}
 		m.s.bridge.Call("pickfiles", int(it.Count), limit)
 	case driver.ItemPickDirectories:
@@ -829,6 +828,9 @@ func (m *mounter) itemWithDetach(b *driver.MountBatch, it *driver.MountItem, det
 		// showed: the render layer starts it at Before's frame and moves
 		// it to its own over the batch's layout animation.
 		m.o.op("match", it.ID).num(float64(it.Before))
+	case driver.ItemBlockNative:
+		// ArkUI cannot be kept from scrolling, but the responder keeps its touches while it does.
+		m.presses.blocking = it.ID
 	case driver.ItemKeymap:
 		m.keys = append([]driver.KeyBinding(nil), it.Keys()...)
 		m.keyMatcher.SetKeymap(m.keys)
@@ -978,9 +980,6 @@ func (m *mounter) itemWithDetach(b *driver.MountBatch, it *driver.MountItem, det
 		bits := it.Events
 		if v := m.views[it.ID]; v != nil {
 			v.events = bits
-			// A field takes a press to focus even when the app asks for
-			// none, as ArkUI's own hit test does.
-			v.pressable = bits.Has(driver.EventPress) || v.kind == driver.KindInput || v.kind == driver.KindWeb
 		}
 		m.o.op("e", it.ID).
 			boolean(bits.Has(driver.EventPress)).
@@ -1043,6 +1042,10 @@ func (m *mounter) style(id driver.NodeID, s *driver.ViewStyle) {
 	if m.anim != nil {
 		anim, animated = m.anim.Values(id)
 	}
+	if s == &driver.ZeroViewStyle && !animated {
+		// The engine sent the view no style yet; its opacity is not 0.
+		return
+	}
 	vs := *s
 	var size driver.Size
 	if v := m.views[id]; v != nil {
@@ -1068,9 +1071,6 @@ func (m *mounter) style(id driver.NodeID, s *driver.ViewStyle) {
 		borderColor = s.BorderColors.Top
 	}
 	opacity := float64(s.Opacity)
-	if !animated && opacity == 0 && s.Background == 0 && radius == 0 && border == 0 && !s.Hidden && !s.Clip && s.Effects == nil {
-		return
-	}
 	t := s.Transform
 	sx, sy := t.ScaleX, t.ScaleY
 	if sx == 0 {
@@ -1133,8 +1133,17 @@ func (m *mounter) text(id driver.NodeID, t *driver.TextContent) {
 		boolean(f.Italic).str(f.Family).str(webstyle.Color(st.Color)).
 		num(float64(st.LineHeight)).num(float64(align)).num(float64(t.MaxLines)).
 		num(float64(max(st.Indent, 0)))
-	if runs := textRunsJSON(t); runs != "" {
+	runs := textRunsJSON(t)
+	v := m.views[id]
+	if runs == "" && v != nil && v.runs {
+		// The host keeps drawing the runs a text had, so one that lost its spans is a single run.
+		runs = plainRunJSON(t)
+	}
+	if runs != "" {
 		m.o.op("tr", id).str(runs)
+		if v != nil {
+			v.runs = true
+		}
 	}
 }
 
@@ -1181,7 +1190,22 @@ func (m *mounter) scrollTo(id driver.NodeID, offset driver.Point, animated bool)
 	if m.scene != nil {
 		m.scene.setScrollOffset(id, offset)
 	}
-	m.o.op("so", id).num(float64(offset.X)).num(float64(offset.Y)).boolean(animated)
+	x, y := float64(offset.X), float64(offset.Y)
+	if v := m.views[id]; v != nil {
+		// The host scrolls only when the offset it is sent changes, though the user may have scrolled since: one that would be written the same goes a hair apart. An op holds hundredths, and Points, a float32, cannot hold one in long content, so the hair is added as it is written.
+		sent := scrollKey(x, y)
+		if sent == v.sentScroll {
+			y += max(0.01, math.Abs(y)*1e-15)
+			sent = scrollKey(x, y)
+		}
+		v.sentScroll = sent
+	}
+	m.o.op("so", id).num(x).num(y).boolean(animated)
+}
+
+// scrollKey is an offset as op so writes it.
+func scrollKey(x, y float64) string {
+	return string(batch.AppendNum(append(batch.AppendNum(nil, x), ','), y))
 }
 
 // scrolled reports where the user left scroll view id.
@@ -1193,6 +1217,9 @@ func (m *mounter) scrolled(id driver.NodeID, offset driver.Point) {
 	v.offset = offset
 	if m.scene != nil {
 		m.scene.setScrollOffset(id, offset)
+	}
+	if m.presses != nil {
+		m.presses.scrolled(id)
 	}
 	m.s.dispatch(driver.Event{Kind: driver.EventScroll, ID: id, Point: offset, Count: v.applied})
 }
@@ -1288,6 +1315,15 @@ func (m *mounter) edited(id driver.NodeID, text string) {
 	}
 }
 
+// submitted reports the return key in text field id with the text it holds, which the host does not send.
+func (m *mounter) submitted(id driver.NodeID) {
+	v := m.views[id]
+	if v == nil {
+		return
+	}
+	m.s.dispatch(driver.Event{Kind: driver.EventSubmitEditing, ID: id, Text: v.value})
+}
+
 // pasted reports a native paste event on text field id.
 func (m *mounter) pasted(id driver.NodeID, text string) {
 	v := m.views[id]
@@ -1304,48 +1340,6 @@ func (m *mounter) selectionChanged(id driver.NodeID, selection driver.TextRange)
 		v.selection, v.selected = selection, true
 		m.s.dispatch(driver.Event{Kind: driver.EventSelectionChange, ID: id, Index: selection.Start, Count: uint32(selection.End)})
 	}
-}
-
-// pressTarget returns the view a press at p goes to: the deepest view that asks for a press and holds p within every scroll view around it, the latest inserted among equally deep ones. A page gets the view from ArkUI's hit test; a test has only the point, so it asks the frames the engine sent. ArkUI's Scroll clips its content, so a row scrolled out of its viewport, such as one under a tab bar below the scroll view, takes no press there.
-func (m *mounter) pressTarget(p driver.Point) driver.NodeID {
-	var best *view
-	bestDepth := -1
-	for _, v := range m.views {
-		if !v.pressable {
-			continue
-		}
-		b, depth := m.surfaceBounds(v)
-		if !holds(b, p) || !m.inScrollViewports(v, p) {
-			continue
-		}
-		if best == nil || depth > bestDepth || (depth == bestDepth && v.order > best.order) {
-			best, bestDepth = v, depth
-		}
-	}
-	if best == nil {
-		return 0
-	}
-	return best.id
-}
-
-// holds reports whether b holds p.
-func holds(b driver.Bounds, p driver.Point) bool {
-	return p.X >= b.Origin.X && p.Y >= b.Origin.Y && p.X < b.Origin.X+b.Size.Width && p.Y < b.Origin.Y+b.Size.Height
-}
-
-// inScrollViewports reports whether p is inside the bounds of every scroll view or Overflow: Hidden clipping ancestor around v.
-func (m *mounter) inScrollViewports(v *view, p driver.Point) bool {
-	seen := map[driver.NodeID]bool{v.id: true}
-	for a := m.views[v.parent]; a != nil && !seen[a.id]; a = m.views[a.parent] {
-		seen[a.id] = true
-		if a.kind != driver.KindScroll && !a.viewStyle().Clip {
-			continue
-		}
-		if b, _ := m.surfaceBounds(a); !holds(b, p) {
-			return false
-		}
-	}
-	return true
 }
 
 // surfaceBounds returns v's frame on the page and how deep it is: its
@@ -1389,14 +1383,6 @@ func (m *mounter) scrollTarget(p driver.Point) driver.NodeID {
 		return 0
 	}
 	return best.id
-}
-
-// press reports a press on id at page.
-func (m *mounter) press(id driver.NodeID, kind driver.EventKind, page driver.Point, mods driver.Modifiers) {
-	if kind == driver.EventPressDown {
-		m.keyMatcher.Reset()
-	}
-	m.s.dispatch(driver.Event{Kind: kind, ID: id, Point: page, Page: page, Modifiers: mods})
 }
 
 // editing says whether a text input or a web view has the keyboard focus,

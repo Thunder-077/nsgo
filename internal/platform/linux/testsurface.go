@@ -234,8 +234,9 @@ func (t *testSurface) Drag(path []driver.Point) error {
 		at = to
 	}
 	t.scripted(func() {
-		t.w.pointerUp(at)
+		// GTK ends the drag gesture before the click gesture reports the release.
 		dragEndCallback(0, float64(at.X-path[0].X), float64(at.Y-path[0].Y), t.w.handle)
+		t.w.pointerUp(at)
 	})
 	return nil
 }
@@ -711,6 +712,11 @@ func (t *testSurface) keyAt(name string, keyval, identity, state uint32, press, 
 			gSignalEmitByName(edit, cstr("backspace"))
 		case state == 0 && (name == "enter" || name == "return") && v.textView == 0:
 			gSignalEmitByName(v.entry, cstr("activate"))
+		case state&^(gdkShift|gdkAlt) == 0 && (name == "enter" || name == "return") && v.textView != 0 && !v.fs.Composing():
+			// The text view's own key controller answers Return (areaKeyCallback), which no key GTK did not deliver reaches.
+			if t.w.areaReturn(v, state) {
+				enter(v, "\n")
+			}
 		default:
 			return
 		}
@@ -733,22 +739,18 @@ func (t *testSurface) Back() error {
 }
 
 var (
-	hostWindowGetToplevels func() uintptr
-	gtkButtonGetLabel      func(b uintptr) uintptr
-	gtkButtonType          func() uintptr
-	gTypeCheckInstanceIs   func(instance, gtype uintptr) int32
-	hostWindowTransientFor func(uintptr) uintptr
+	gtkButtonGetLabel    func(b uintptr) uintptr
+	gtkButtonType        func() uintptr
+	gTypeCheckInstanceIs func(instance, gtype uintptr) int32
 )
 
 func loadDialogs() {
-	if hostWindowGetToplevels != nil {
+	if gtkButtonType != nil {
 		return
 	}
-	purego.RegisterLibFunc(&hostWindowGetToplevels, gtkLib, "gtk_window_get_toplevels")
 	purego.RegisterLibFunc(&gtkButtonGetLabel, gtkLib, "gtk_button_get_label")
 	purego.RegisterLibFunc(&gtkButtonType, gtkLib, "gtk_button_get_type")
 	purego.RegisterLibFunc(&gTypeCheckInstanceIs, gobjectLib, "g_type_check_instance_is_a")
-	purego.RegisterLibFunc(&hostWindowTransientFor, gtkLib, "gtk_window_get_transient_for")
 }
 
 // findButton finds the button labelled label under widget.
@@ -797,21 +799,17 @@ func (t *testSurface) answer(id uint32, index int) (done bool, err error) {
 				}
 			}
 		}
-		tops := hostWindowGetToplevels()
-		for i := range gListModelGetNItems(tops) {
-			win := gListModelGetItem(tops, i)
-			if hostWindowTransientFor(win) != t.w.toplevel() {
-				gObjectUnref(win)
-				continue
-			}
+		if label == "" && !dismissible(&a) {
+			err = fmt.Errorf("the alert %d closes only by one of its buttons", id)
+			return
+		}
+		for _, win := range t.w.dialogs() {
 			if label == "" {
 				gtkWindowClose(win)
-				gObjectUnref(win)
 				done = true
 				return
 			}
 			b := findButton(win, label)
-			gObjectUnref(win)
 			if b != 0 {
 				gSignalEmitByName(b, cstr("clicked"))
 				done = true
