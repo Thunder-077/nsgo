@@ -302,15 +302,7 @@ func (h *richEditHost) close() {
 	reHostRelease(h)
 }
 
-// scale returns the DPI scale RichEdit uses for its internal pixel coordinates.
-// Windowless RichEdit reads LOGPIXELSX from the host's GDI DC, which reflects
-// the system DPI rather than the window's current per-monitor DPI.
 func (h *richEditHost) scale() float64 {
-	if getDpiForSystem.Find() == nil {
-		if dpi, _, _ := getDpiForSystem.Call(); dpi != 0 {
-			return float64(dpi) / 96
-		}
-	}
 	if h != nil && h.in != nil && h.in.w != nil && h.in.w.scale > 0 {
 		return h.in.w.scale
 	}
@@ -892,12 +884,8 @@ func (h *richEditHost) localToScreen(pt *point) bool {
 		world = translation(float64(b.Origin.X), float64(b.Origin.Y))
 	}
 	gx, gy := world.apply(lx, ly)
-	ws := in.w.scale
-	if ws <= 0 {
-		ws = 1
-	}
-	pt.X = int32(math.Round(gx * ws))
-	pt.Y = int32(math.Round(gy * ws))
+	pt.X = int32(math.Round(gx * s))
+	pt.Y = int32(math.Round(gy * s))
 	r, _, _ := clientToScreen.Call(in.w.hwnd, uintptr(unsafe.Pointer(pt)))
 	return r != 0
 }
