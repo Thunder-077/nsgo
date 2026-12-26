@@ -182,7 +182,7 @@ func (a *App) PressAtWith(selector string, at driver.Point, mods driver.Modifier
 	}
 	m := a.pick(selector, "view", func(m *View) (*View, bool) { return m, true })
 	page := m.pagePoint(at)
-	v := a.pressableAt(page)
+	v := a.pressableAtFrom(a.hitRoot(m), page)
 	if v == nil {
 		a.failWithDumpf("nsgotest: nothing pressable at %v in %q", at, selector)
 	}
@@ -356,19 +356,41 @@ func walk(v *View, fn func(*View)) {
 	}
 }
 
+// hitRoot is the root tree to hit-test a point in m: headless, a view in a
+// detached root the platform places itself (a screen's header view or a
+// keyboard accessory bar) lives at 0, 0 in its own root rather than under
+// a.rootID, so hit-testing starts there instead of mixing separate roots at
+// the surface's corner.
+func (a *App) hitRoot(m *View) *View {
+	if a.target == nil && m != nil {
+		r := m
+		for r.Parent != nil {
+			r = r.Parent
+		}
+		if r != a.views[a.rootID] {
+			return r
+		}
+	}
+	return a.views[a.rootID]
+}
+
 // pressableAt finds the press target at p. Headless, views without press
 // handlers can still hit-test, so search only within the hit's ancestor
 // chain. A touch-only descendant does not take the press from a button.
 func (a *App) pressableAt(p driver.Point) *View {
+	return a.pressableAtFrom(a.views[a.rootID], p)
+}
+
+func (a *App) pressableAtFrom(root *View, p driver.Point) *View {
 	if a.target != nil {
 		// Native input goes through the platform's own hit testing.
-		if v := a.viewAt(p, primaryPressTarget); v != nil {
+		if v := a.viewAtFrom(root, p, primaryPressTarget); v != nil {
 			return v
 		}
-		return a.viewAt(p, pointerPressable)
+		return a.viewAtFrom(root, p, pointerPressable)
 	}
 	var touch *View
-	for v := a.viewAt(p, func(*View) bool { return true }); v != nil; v = v.Parent {
+	for v := a.viewAtFrom(root, p, func(*View) bool { return true }); v != nil; v = v.Parent {
 		if v.Props.PointerEvents == driver.PointerEventsBoxNone {
 			continue
 		}
@@ -385,6 +407,13 @@ func (a *App) pressableAt(p driver.Point) *View {
 // viewAt returns the topmost visible view at the surface point p that ok
 // accepts, as a pointer there finds it.
 func (a *App) viewAt(p driver.Point, ok func(*View) bool) *View {
+	return a.viewAtFrom(a.views[a.rootID], p, ok)
+}
+
+func (a *App) viewAtFrom(root *View, p driver.Point, ok func(*View) bool) *View {
+	if root == nil {
+		return nil
+	}
 	var visit func(*View, driver.Point) *View
 	visit = func(v *View, at driver.Point) *View {
 		s := v.Animated.Apply(v.Style)
@@ -422,10 +451,7 @@ func (a *App) viewAt(p driver.Point, ok func(*View) bool) *View {
 		}
 		return nil
 	}
-	if r := a.views[a.rootID]; r != nil {
-		return visit(r, p)
-	}
-	return nil
+	return visit(root, p)
 }
 
 // PressDown starts a press on the view selector matches, or the pressable
@@ -546,7 +572,7 @@ func (a *App) LongPressAt(selector string, at driver.Point) {
 	a.step("longPressAt(%s, %v, %v)", selector, at.X, at.Y)
 	m := a.pick(selector, "view", func(m *View) (*View, bool) { return m, true })
 	page := m.pagePoint(at)
-	v := a.viewAt(page, func(v *View) bool {
+	v := a.viewAtFrom(a.hitRoot(m), page, func(v *View) bool {
 		return v.Events.Has(driver.EventLongPress) || pressable(v) || v.Events.Has(driver.EventTouch) ||
 			v.Props.SelectionArea || v.Kind == KindText && v.Props.Selectable == driver.SelectableOn ||
 			v.Kind == KindInput && a.target != nil
@@ -633,7 +659,7 @@ func (a *App) RightClickAt(selector string, at driver.Point) {
 		}
 		return true
 	}
-	v := a.viewAt(page, hears)
+	v := a.viewAtFrom(a.hitRoot(m), page, hears)
 	if v == nil {
 		v = m.upTo(hears)
 	}
@@ -1054,8 +1080,9 @@ func (a *App) moveSelection(v *View, r driver.TextRange) {
 
 // Compose has an input method compose text in the field selector names;
 // "" ends the composition, after the Type of what it commits, or Commit
-// commits it. While it lasts the field holds the values the app sets, as
-// platforms do. Under nsgo test -target it goes through the platform's
+// commits it, and Escape no binding takes drops it, as the input method does.
+// While it lasts the field holds the values the app sets, as platforms do.
+// Under nsgo test -target it goes through the platform's
 // text input client, as an input method's does.
 func (a *App) Compose(selector, text string) {
 	a.t.Helper()
@@ -1074,6 +1101,11 @@ func (a *App) Compose(selector, text string) {
 		}
 		return
 	}
+	a.endComposition(v)
+}
+
+// endComposition ends what v composes, which leaves none of it in the text.
+func (a *App) endComposition(v *View) {
 	v.Composing = ""
 	if v.Events.Has(driver.EventCompositionChange) {
 		a.dispatch(driver.Event{Kind: driver.EventCompositionChange, ID: v.ID, Finished: true})
@@ -1190,7 +1222,7 @@ func (a *App) KeyCommands() []KeyCommand {
 	return out
 }
 
-// Key presses a key on a hardware keyboard, as the app's keymap reads it ("mod+s", "Escape", "a", or a modifier alone, "shift"), and lets it come up: the focused view's OnKeyDown hears it first, and a key it consumes goes no further; else a binding of the keymap fires, unless the focused view uses the key itself as on a device (core.KeyAuto), a field its editing keys, a pressable view Return and Space, a slider or a tab bar its arrows; else, in a desktop or web environment, Tab and Shift+Tab move the keyboard focus between fields and pressable views, and Return or Space press the pressable view it is on with the modifiers held, except with Alt on Windows, where they go to the window menu; else the focused field takes a character, Backspace or Enter, mod+a selects all its text, and mod+c, mod+x and mod+v copy, cut and paste with Clipboard when no application-menu item has the key as its shortcut; else, in a macOS, Windows or Linux environment, the enabled application-menu item with the key as its shortcut is chosen, unless it is NotInText and a field or web view has the focus; else Escape goes back. A key nothing takes does nothing, as on a device. Then the key comes up, which OnKeyUp of the view that heard it go down hears, with the key's modifiers still held. The modifiers KeyDown holds join the key, so KeyDown("shift") then Key("a") presses shift+a.
+// Key presses a key on a hardware keyboard, as the app's keymap reads it ("mod+s", "Escape", "a", or a modifier alone, "shift"), and lets it come up: the focused view's OnKeyDown hears it first, and a key it consumes goes no further; else a binding of the keymap fires, unless the focused view uses the key itself as on a device (core.KeyAuto), a field its editing keys, a pressable view Return and Space, a slider or a tab bar its arrows; else, in a desktop or web environment, Tab and Shift+Tab move the keyboard focus between fields and pressable views, and Return or Space press the pressable view it is on with the modifiers held, except with Alt on Windows, where they go to the window menu; else the focused field takes a character, Backspace or Enter, mod+a selects all its text, and mod+c, mod+x and mod+v copy, cut and paste with Clipboard when no application-menu item has the key as its shortcut; else, in a macOS, Windows or Linux environment, the enabled application-menu item with the key as its shortcut is chosen, unless it is NotInText and a field or web view has the focus; else Escape goes back, once however long it is held. A key nothing takes does nothing, as on a device. Then the key comes up, which OnKeyUp of the view that heard it go down hears, with the key's modifiers still held. The modifiers KeyDown holds join the key, so KeyDown("shift") then Key("a") presses shift+a.
 func (a *App) Key(key string) {
 	a.t.Helper()
 	a.step("key(%s)", key)
@@ -1317,11 +1349,6 @@ func (a *App) press(key, code string) {
 	if !a.keyModifiers(keyMods).HoldsShortcut(false) {
 		a.inputBy(driver.ModalityKeyboard)
 	}
-	if (k == "escape" || strings.HasSuffix(k, "+escape")) && a.unlockPointer() {
-		a.keyMatcher.Reset()
-		a.done()
-		return
-	}
 	names := a.keyNames(k)
 	identity := code
 	if identity == "" {
@@ -1329,6 +1356,18 @@ func (a *App) press(key, code string) {
 		identity = name
 	}
 	_, repeat := a.held[identity]
+	if (k == "escape" || strings.HasSuffix(k, "+escape")) && a.unlockPointer() {
+		if !repeat {
+			// Held from here, so its repeats do not go back.
+			if a.held == nil {
+				a.held = map[string]heldKey{}
+			}
+			a.held[identity] = heldKey{name: name, code: code}
+		}
+		a.keyMatcher.Reset()
+		a.done()
+		return
+	}
 	if a.keyDown(keyMods, name, code, identity, repeat) {
 		a.keyMatcher.Reset()
 		return
@@ -1408,6 +1447,10 @@ func (a *App) press(key, code string) {
 		if !v.Focused || v.Kind != KindInput || v.Input.Readonly || v.Input.Disabled {
 			continue
 		}
+		if k == "escape" && v.Composing != "" {
+			a.endComposition(v)
+			return
+		}
 		if v.Composing == "" && a.env != nil && (a.env.OS == driver.OSMacOS || a.env.OS == driver.OSIOS) && v.Input.ReportTextCommands {
 			if cmds := macTextCommands[k]; len(cmds) > 0 {
 				for _, cmd := range cmds {
@@ -1479,7 +1522,7 @@ func (a *App) press(key, code string) {
 			a.selectedArea, a.selectedText, a.selectedItem = 0, "", nil
 		}
 	}
-	if k == "escape" {
+	if k == "escape" && !repeat { // one press closes one layer
 		a.dispatch(driver.Event{Kind: driver.EventBack, ID: a.rootID})
 	}
 }

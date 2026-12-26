@@ -703,7 +703,7 @@ func (a *App) hoverAt(selector string, local *driver.Point) {
 		return
 	}
 	var next []*View
-	for p := a.viewAt(at, func(*View) bool { return true }); p != nil; p = p.Parent {
+	for p := a.viewAtFrom(a.hitRoot(v), at, func(*View) bool { return true }); p != nil; p = p.Parent {
 		if p.Events.Has(driver.EventMouseEnter) || p.Events.Has(driver.EventMouseLeave) || p.Events.Has(driver.EventMouseMove) {
 			next = append(next, p)
 		}
@@ -875,6 +875,7 @@ func (a *App) mouseButton(selector string, local *driver.Point, button driver.Mo
 		}
 		a.keyMatcher.Reset()
 		a.pressAux(button, at)
+		a.pressOutside(a.viewAt(at, func(*View) bool { return true }), at)
 		target := a.viewAt(at, func(v *View) bool { return v.Events.Has(driver.EventMouseDown) })
 		var targetID driver.NodeID
 		if target != nil {

@@ -55,6 +55,10 @@ func (s *surface) listenFocus(ls *listeners) {
 		v := s.target(e.Get("target"))
 		if v != nil && v.kind != driver.KindInput && v.pressable() || s.pressedThrough(v) {
 			e.Call("preventDefault")
+			// Canceling the press also keeps the browser from moving keyboard focus into an embedded page, so its keys would keep going to the page around it.
+			if !s.doc.Call("hasFocus").Bool() {
+				js.Global().Call("focus")
+			}
 		}
 	})
 	ls.on(s.host, "keydown", s.tabFocusScope)
@@ -184,7 +188,7 @@ func (s *surface) newestModal() *view {
 	return newest
 }
 
-// coverViews makes what is under the newest modal shown inert and nothing else, and takes the focus off an element that is, remembering it. A batch runs it before its focus commands, so a modal that focuses its own stop as it comes still gives the focus back to what it covered, and once it is in.
+// coverViews makes what is under the newest modal shown inert and nothing else (aria-modal would hide what shows above it from screen readers too), and takes the focus off an element that is, remembering it. A batch runs it before its focus commands, so a modal that focuses its own stop as it comes still gives the focus back to what it covered, and once it is in.
 func (s *surface) coverViews() {
 	c := &s.covers
 	if !c.stale {
